@@ -1,7 +1,12 @@
 import json
+import os
+import shutil
 import sqlite3
+import subprocess
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -308,10 +313,15 @@ def test_report_refresh_is_detached_and_uses_project_configuration(
     project = ProjectConfig(repo=repo, visualization_path=tmp_path / "flow.html")
     calls: list[tuple[tuple[str, ...], dict[str, object]]] = []
 
-    monkeypatch.setattr(
-        "dev_agents.visualize.subprocess.Popen",
-        lambda command, **kwargs: calls.append((tuple(command), kwargs)),
-    )
+    class FakeProcess:
+        def wait(self) -> int:
+            return 0
+
+    def fake_popen(command: list[str], **kwargs: object) -> FakeProcess:
+        calls.append((tuple(command), kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr("dev_agents.visualize.subprocess.Popen", fake_popen)
 
     schedule_report_refresh("demo", project)
 
@@ -321,6 +331,37 @@ def test_report_refresh_is_detached_and_uses_project_configuration(
     assert str(tmp_path / "flow.html") in command
     assert kwargs["start_new_session"] is True
     assert default_report_path("demo").name == "dev-agents-flow.html"
+
+
+def test_report_refresh_reaps_the_child_so_the_daemon_keeps_no_zombie(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    project = ProjectConfig(repo=repo, visualization_path=tmp_path / "flow.html")
+    started: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
+
+    def recording_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        process = real_popen(*args, **kwargs)
+        started.append(process)
+        return process
+
+    # `true` ignores the refresh arguments and exits at once.
+    monkeypatch.setattr("dev_agents.visualize.sys.executable", shutil.which("true"))
+    monkeypatch.setattr("dev_agents.visualize.subprocess.Popen", recording_popen)
+
+    schedule_report_refresh("demo", project)
+
+    assert len(started) == 1
+    process = started[0]
+    # Only a wait in schedule_report_refresh sets returncode; the test never polls the child.
+    deadline = time.monotonic() + 5
+    while process.returncode is None:
+        assert time.monotonic() < deadline, "the refresh child was never reaped"
+        time.sleep(0.02)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(process.pid, os.WNOHANG)
 
 
 def test_refresh_report_run_url_deploys_a_fresh_snapshot_before_linking(

@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
+from threading import Thread
 from typing import Any, cast
 from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
@@ -433,7 +434,7 @@ def schedule_report_refresh(project_name: str, project: ProjectConfig) -> None:
         json.dumps(project.model_dump(mode="json"), separators=(",", ":")),
     ]
     try:
-        subprocess.Popen(
+        process = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -444,6 +445,9 @@ def schedule_report_refresh(project_name: str, project: ProjectConfig) -> None:
     except OSError:
         # Report refresh is observability only and must never alter job success.
         return
+    # Reap the child when it exits. Without a wait, the long-running daemon keeps it as a
+    # zombie until its next subprocess call; a CLI that exits first leaves it to init.
+    Thread(target=process.wait, name="report-refresh-reaper", daemon=True).start()
 
 
 def _pr_graph(*, review: bool) -> dict[str, list[dict[str, Any]]]:
