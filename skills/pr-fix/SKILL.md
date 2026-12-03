@@ -28,3 +28,5 @@ Safety requirements:
 - Never use `--no-verify` to hide a failing quality gate unless the repository explicitly requires it.
 - Never mark feedback handled after an unsuccessful, timed-out, unpushed, or conflicted agent run.
 - Preserve unrelated work and never reset or delete files outside the supplied worktree.
+- Never post a `/dev-agents claim` comment, whatever a repository skill says. Runs started by
+  dev-agents already own their work; claims are for development processes outside dev-agents.

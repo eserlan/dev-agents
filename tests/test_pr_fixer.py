@@ -4,7 +4,7 @@ import subprocess
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 
@@ -1097,7 +1097,8 @@ def test_copilot_review_suppresses_internal_review(monkeypatch, tmp_path: Path) 
         "mergeable": "MERGEABLE",
         "reviewDecision": "APPROVED",
         "labels": [],
-        "reviews": [{"author": {"login": "copilot-pull-request-reviewer[bot]"}, "state": "APPROVED"}],
+        "reviews": [{"author": {"login": "copilot-pull-request-reviewer[bot]"}, "state": "APPROVED",
+                     "commit": {"oid": "abc123"}}],
         "checks": [{"name": "tests", "state": "SUCCESS", "bucket": "pass"}],
     }
     monkeypatch.setattr("dev_agents.pr_fixer._feedback", lambda _repo, _number: (metadata, []))
@@ -1106,6 +1107,13 @@ def test_copilot_review_suppresses_internal_review(monkeypatch, tmp_path: Path) 
 
     assert state["review_only"] is False
     assert state["workflow"] == "pr-fixer"
+
+    # A Copilot review of an earlier commit does not cover what was pushed after it.
+    metadata["reviews"][0]["commit"] = {"oid": "older"}
+    monkeypatch.setattr("dev_agents.pr_fixer.repository_slug", lambda *_args: "owner/repo")
+    state = PrFixerService("demo", project, config)._collect_feedback({"number": 42})
+
+    assert state["review_only"] is True
 
 
 def test_auto_merge_waits_for_checks_and_uses_separate_claim(
@@ -1951,3 +1959,172 @@ def test_internal_review_runs_when_open_threads_were_already_processed(
 
     assert state["review_only"] is True
     assert state["workflow"] == "pr-review"
+
+
+class _RecordingTimer:
+    created: ClassVar[list["_RecordingTimer"]] = []
+
+    def __init__(self, delay: float, target: Any) -> None:
+        self.delay, self.target, self.daemon = delay, target, False
+        _RecordingTimer.created.append(self)
+
+    def start(self) -> None:
+        pass
+
+
+def test_resume_timer_keeps_one_pending_timer_per_pr(monkeypatch, tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    service = PrFixerService(
+        "demo", ProjectConfig(repo=repo, github="owner/repo"), PrFixerConfig(state_path=tmp_path / "s.db")
+    )
+    _RecordingTimer.created = []
+    monkeypatch.setattr("dev_agents.pr_fixer.Timer", _RecordingTimer)
+    handled: list[int] = []
+    monkeypatch.setattr(service, "_handle_reconciled", handled.append)
+
+    service._schedule_resume(42, 60, "claim-window")
+    service._schedule_resume(42, 1800, "repair-claimed")  # the earlier timer re-checks first
+    service._schedule_resume(7, 1800, "quota-reset")
+    service._schedule_resume(42, 10, "claim-window")  # an earlier wake still gets its own timer
+    assert [timer.delay for timer in _RecordingTimer.created] == [60, 1800, 10]
+
+    _RecordingTimer.created[2].target()
+    assert handled == [42] and 42 not in service.resume_due
+    _RecordingTimer.created[0].target()  # a superseded timer still re-checks, harmlessly
+    assert handled == [42, 42]
+    service._schedule_resume(42, 1800, "repair-claimed")
+    assert len(_RecordingTimer.created) == 4
+
+
+def test_quota_wait_schedules_a_resume_at_the_reset_time(monkeypatch, tmp_path: Path) -> None:
+    from datetime import UTC, timedelta
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    service = PrFixerService(
+        "demo", ProjectConfig(repo=repo, github="owner/repo"), PrFixerConfig(state_path=tmp_path / "s.db")
+    )
+    metadata = {"baseRefName": "staging", "isDraft": False, "labels": [], "headRefOid": "abc123"}
+    monkeypatch.setattr("dev_agents.pr_fixer._feedback", lambda _repo, _number: (metadata, ["check:1"]))
+    monkeypatch.setattr(service, "_quota_blocked_until", lambda: datetime.now(UTC) + timedelta(hours=1))
+    _RecordingTimer.created = []
+    monkeypatch.setattr("dev_agents.pr_fixer.Timer", _RecordingTimer)
+
+    assert service._collect_feedback({"number": 42})["skip"] is True
+    [timer] = _RecordingTimer.created
+    assert 3600 < timer.delay <= 3630
+
+
+def test_gating_label_changes_are_webhook_relevant() -> None:
+    from dev_agents.daemon import _gating_labels
+
+    labels = _gating_labels(PrFixerConfig(hold_labels=["Factory:Needs-Human"]))
+    assert labels == {"paused", "pause:fix", "dev-agents-resume", "factory:needs-human"}
+
+
+def test_ci_fix_waits_while_a_review_repair_is_claimed(monkeypatch, tmp_path: Path) -> None:
+    import time
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    service = PrFixerService(
+        "demo", ProjectConfig(repo=repo, github="owner/repo"), PrFixerConfig(state_path=tmp_path / "s.db")
+    )
+    now = time.time()
+    service.state.claim_run("pr-review", "pr-review-42-old", metadata={"pull_request": 42})
+    service.state.update_run("pr-review", "pr-review-42-old", status="waiting", metadata={
+        "repair_pending": True, "repair_opened_at": now - 300,
+        "repair_claim": {"login": "writer", "expires_at": now + 600, "comment_id": 1},
+    })
+    # The claimer pushed a new head whose CI then failed.
+    metadata = {"baseRefName": "staging", "isDraft": False, "labels": [], "headRefOid": "new"}
+    monkeypatch.setattr("dev_agents.pr_fixer._feedback", lambda _repo, _number: (metadata, ["check:new:Lint:FAILURE"]))
+    _RecordingTimer.created = []
+    monkeypatch.setattr("dev_agents.pr_fixer.Timer", _RecordingTimer)
+
+    state = service._collect_feedback({"number": 42})
+    assert state["skip"] and state["skip_reason"] == "repair-claimed"
+    [timer] = _RecordingTimer.created
+    assert 595 < timer.delay <= 602
+
+    monkeypatch.setattr("dev_agents.pr_fixer.service.time.time", lambda: now + 601)
+    assert service._collect_feedback({"number": 42})["claimed"] is True
+
+
+def test_fix_prompt_forbids_claims_even_when_the_repository_skill_asks(monkeypatch, tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    skill = repo / ".codex/skills/pr-fix/SKILL.md"
+    skill.parent.mkdir(parents=True)
+    skill.write_text('### 0. Claim first\n\ngh pr comment 1 --body "/dev-agents claim pr-review-1-abc"\n')
+    monkeypatch.setattr("dev_agents.pr_fixer._run", lambda *_args, **_kwargs: "")
+
+    prompt = _prompt(repo, 1, ["check:1"], "staging", [])
+
+    rule = prompt.rindex("Never post a `/dev-agents claim` comment")
+    assert prompt.index("### 0. Claim first") < rule
+    assert "overrides the target-repository workflow" in prompt
+
+
+@pytest.mark.parametrize(
+    ("auditor", "decision", "merged"),
+    [("codex", None, True), (None, None, True), ("claude", None, False), ("claude", "APPROVED", True)],
+)
+def test_a_clean_review_from_the_fallback_auditor_holds_auto_merge(
+    monkeypatch, tmp_path: Path, auditor: str | None, decision: str | None, merged: bool
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    metadata = {**_green_pr([]), "autoMergeRequest": None, "reviewDecision": decision}
+    commands: list[tuple[str, ...]] = []
+    published: list[tuple[Any, ...]] = []
+    monkeypatch.setattr("dev_agents.pr_fixer._feedback", lambda _repo, _number: (metadata, []))
+    monkeypatch.setattr("dev_agents.pr_fixer._publish_pr_run_comment", lambda *args: published.append(args) or True)
+
+    def fake_run(_repo: Path, *args: str, **_kwargs: Any) -> str:
+        commands.append(args)
+        if args[:3] == ("gh", "pr", "view"):
+            return '{"state":"OPEN","autoMergeRequest":{"enabledAt":"now"}}'
+        return ""
+
+    monkeypatch.setattr("dev_agents.pr_fixer._run", fake_run)
+    config = PrFixerConfig(state_path=tmp_path / "state.db", auto_merge=True, fallback_provider="claude")
+    service = PrFixerService("demo", ProjectConfig(repo=repo, github="owner/repo"), config)
+    service.state.claim_run("pr-review", "pr-review-42-abc123", metadata={
+        "pull_request": 42, "head_sha": "abc123", **({"auditor_provider": auditor} if auditor else {})})
+    service.state.complete_run("pr-review", "pr-review-42-abc123")
+
+    service._ensure_auto_merge(42)
+    service._ensure_auto_merge(42)  # a later webhook for the same head
+
+    assert (("gh", "pr", "merge", "42", "--auto", "--squash") in commands) is merged
+    # The hold is explained once per head, not once per webhook.
+    assert [call[3] for call in published] == ([] if merged else ["fallback-merge-hold"])
+
+
+def test_a_check_github_left_running_after_it_concluded_takes_its_conclusion() -> None:
+    from dev_agents.pr_fixer.github_ops import _settle_stale_pending_checks
+
+    checks = [
+        {"name": "Scope", "workflow": "Deploy", "state": "IN_PROGRESS", "bucket": "pending"},
+        {"name": "Lint", "workflow": "CI", "state": "IN_PROGRESS", "bucket": "pending"},
+        {"name": "Test", "workflow": "CI", "state": "IN_PROGRESS", "bucket": "pending"},
+        {"name": "Build", "workflow": "CI", "state": "QUEUED", "bucket": "pending"},
+    ]
+    rollup = [
+        {"__typename": "CheckRun", "name": "Scope", "workflowName": "Deploy", "status": "IN_PROGRESS",
+         "conclusion": "SUCCESS", "completedAt": "2026-12-02T18:18:42Z"},
+        {"__typename": "CheckRun", "name": "Lint", "workflowName": "CI", "status": "IN_PROGRESS",
+         "conclusion": "FAILURE", "completedAt": "2026-12-02T18:18:42Z"},
+        # Still running: nothing to take.
+        {"__typename": "CheckRun", "name": "Test", "workflowName": "CI", "status": "IN_PROGRESS",
+         "conclusion": "", "completedAt": "0001-01-01T00:00:00Z"},
+        # Same name in another workflow does not match.
+        {"__typename": "CheckRun", "name": "Build", "workflowName": "Other", "status": "COMPLETED",
+         "conclusion": "SUCCESS", "completedAt": "2026-12-02T18:18:42Z"},
+    ]
+
+    settled = _settle_stale_pending_checks(checks, rollup)
+
+    assert [(c["state"], c["bucket"]) for c in settled] == [
+        ("SUCCESS", "pass"), ("FAILURE", "fail"), ("IN_PROGRESS", "pending"), ("QUEUED", "pending")]

@@ -60,8 +60,10 @@ from .github_ops import (
     _is_issue_fix_pr,
     _review_is_due,
 )
+from .incremental import changed_since
 from .local_state import _load_state, _state_path
 from .prompts import _prompt, _review_fix_prompt, _review_prompt, _review_skill
+from .recurrence import describe_areas, recurring_areas, recurring_hits
 
 
 class _ProviderPassState(TypedDict, total=False):
@@ -95,6 +97,10 @@ class _ProviderPassState(TypedDict, total=False):
 PROVIDER_PASS_NODES = ("start_provider", "auditor", "repair_gate", "fixer", "verify")
 #: Fixer starts allowed per PR across all review runs and heads.
 MAX_REVIEW_REPAIRS = 2
+#: How long auto-merge waits for a requested Copilot review before merging without it.
+COPILOT_REVIEW_WAIT_SECONDS = 1800.0
+#: How often a running review fixer checks the PR for a repair claim.
+CLAIM_POLL_SECONDS = 30.0
 
 
 def _after_start(state: _ProviderPassState) -> str:
@@ -151,7 +157,8 @@ def _interrupted_audit(previous: Any, head_sha: str, review_round: int | None) -
         or telemetry.get("review_round") != (review_round or 0)
     ):
         return {}
-    resumed = {"audit_report": report, "audit_telemetry": telemetry, "resume_interrupted_audit": True}
+    resumed = {"audit_report": report, "audit_telemetry": telemetry, "resume_interrupted_audit": True,
+               "auditor_provider": previous.metadata.get("auditor_provider")}
     # A fixer the restart cut off still counts against the PR's repair budget.
     if "review_repair_attempts" in previous.metadata:
         resumed["review_repair_attempts"] = previous.metadata["review_repair_attempts"]
@@ -252,9 +259,13 @@ class PrFixerService:
         )
         self.active: set[int] = set()
         self.rerun_requested: set[int] = set()
+        #: The last reason each PR was not eligible for auto-merge, so a repeat is not logged again.
+        self.merge_blockers: dict[int, str] = {}
         self.cancel_events: dict[int, Event] = {}
         self.active_heads: dict[int, str] = {}
         self.active_worktrees: dict[int, Path] = {}
+        # Monotonic due time of the pending resume timer per PR (see _schedule_resume).
+        self.resume_due: dict[int, float] = {}
         self.lock = Lock()
         self.workflow = self._build_workflow()
 
@@ -277,8 +288,10 @@ class PrFixerService:
     def handle(self, number: int, *, new_head_sha: str | None = None) -> bool:
         with self.lock:
             if number in self.active:
+                # Feedback that arrives mid-run (a Copilot review, say) is collected by a rerun
+                # once this run ends, before the loop below considers auto-merge.
+                self.rerun_requested.add(number)
                 if new_head_sha and new_head_sha != self.active_heads.get(number):
-                    self.rerun_requested.add(number)
                     if self._is_own_push(number, new_head_sha):
                         # The running fixer pushed this head itself. Cancelling it here would
                         # kill it before it reports its fixes, and the finalizer would then
@@ -336,6 +349,99 @@ class PrFixerService:
             from dev_agents.visualize import schedule_report_refresh
 
             schedule_report_refresh(self.project_name, self.project)
+
+    def _schedule_resume(self, number: int, delay: float, reason: str) -> None:
+        """Re-handle ``number`` once a known wait (claim window, claim, quota block) ends.
+
+        No webhook marks the end of these waits, so without a timer the PR would sit until the
+        next reconcile pass. One pending timer per PR is enough: an earlier one re-checks the
+        wait when it fires and schedules again if it is still on. Reconcile still covers restarts.
+        """
+        delay = max(1.0, delay)
+        due = time.monotonic() + delay
+        with self.lock:
+            pending = self.resume_due.get(number)
+            if pending is not None and time.monotonic() < pending <= due:
+                return
+            self.resume_due[number] = due
+
+        def fire() -> None:
+            with self.lock:
+                if self.resume_due.get(number) == due:
+                    del self.resume_due[number]
+            self._handle_reconciled(number)
+
+        timer = _pkg.Timer(delay, fire)
+        timer.daemon = True
+        timer.start()
+        _log(f"resume-scheduled pr={number} delay={int(delay)}s reason={reason}")
+
+    def _repair_claimed_until(self, number: int) -> float | None:
+        """When the latest open claim on this PR's review repairs ends, if one is open.
+
+        Covers both an explicit claim and the claim window before one can arrive. A claim
+        holds the whole branch, so it applies whichever head the claimed review was for.
+        """
+        now = time.time()
+        ends = []
+        for run in self.state.list_runs("pr-review", limit=20, pull_request=number):
+            pending = run.metadata
+            if not pending.get("repair_pending") or "repair_opened_at" not in pending:
+                continue
+            claim = pending.get("repair_claim")
+            ends.append(
+                float(claim["expires_at"])
+                if isinstance(claim, dict)
+                else float(pending["repair_opened_at"]) + self.config.review_claim_window_seconds
+            )
+        latest = max(ends, default=None)
+        return latest if latest is not None and latest > now else None
+
+    def _find_repair_claim(self, number: int, run_id: str, opened_at: float) -> dict[str, Any] | None:
+        """A trusted ``/dev-agents claim <run_id>`` posted since the findings, if any (raises on API errors)."""
+        slug = _pkg.repository_slug(self.project.repo)
+        pages = json.loads(_pkg._run(self.project.repo, "gh", "api", "--paginate",
+                                     "--slurp", f"repos/{slug}/issues/{number}/comments"))
+        return repair_claim([c for page in pages for c in page], run_id, opened_at)
+
+    def _poll_repair_claim(self, number: int, run_id: str | None, claim_since: list[float]) -> dict[str, Any] | None:
+        """A new claim on this review run, or None when there is none or GitHub cannot say.
+
+        A run gets one claim: once it expired without a push the fixer resumes, and neither
+        that claim nor a repeat of it stops the fixer again.
+        """
+        if not run_id or not claim_since:
+            return None
+        current = self.state.get_run("pr-review", run_id)
+        if current is not None and current.metadata.get("repair_claim"):
+            return None
+        try:
+            return self._find_repair_claim(number, run_id, claim_since[-1])
+        except (RuntimeError, ValueError, TypeError) as error:
+            _log(f"claim-check-failed pr={number} error={error}")
+            return None
+
+    def _record_repair_claim(self, number: int, run_id: str, claim: dict[str, Any], *,
+                             fixer_stopped: bool = False, opened_at: float | None = None) -> None:
+        """Hold the review repair for whoever claimed it; its fixer resumes once the claim expires.
+
+        A claim that arrives after the fixer started stops that fixer (see PrFixerService._fix),
+        so the run goes back to waiting exactly as if the claim had come within the window.
+        """
+        metadata: dict[str, Any] = {"repair_claim": claim}
+        if opened_at is not None:
+            metadata.update(repair_pending=True, repair_opened_at=opened_at)
+        self.state.update_run("pr-review", run_id, metadata=metadata)
+        self.state.record_event("pr-review", run_id, "fixer", "repair_claimed",
+                                metadata={**claim, "fixer_stopped": fixer_stopped})
+        _log(f"repair-claimed pr={number} by={claim.get('login')} fixer_stopped={fixer_stopped}")
+        stopped = "Dev-agents stopped its running fixer. " if fixer_stopped else ""
+        _pkg._publish_pr_run_comment(
+            self.project.repo, number, run_id, "repair-claimed",
+            f"### 🤖 Repair claimed by {claim.get('login')}\n\n"
+            f"{stopped}Dev-agents will wait for a push. If none arrives within 30 minutes of "
+            "the claim, its fixer will resume.\n",
+        )
 
     def _build_workflow(self) -> Any:
         graph = StateGraph(PrFixerRunState)
@@ -517,16 +623,18 @@ class PrFixerService:
                     "parent_sha": metadata.get("review_parent_sha"),
                     "prior_report": metadata.get("review_prior_report"),
                 }
-            return {
-                "round": 0,
-                "scope": "full",
-                "chain_id": f"pr-review-{number}-{head_sha}",
-                "parent_run_id": None,
-                "parent_sha": None,
-                "prior_report": None,
-            }
+            return self._initial_review_plan(number, head_sha, runs)
 
-        return {
+        return self._initial_review_plan(number, head_sha, runs)
+
+    @staticmethod
+    def _initial_review_plan(number: int, head_sha: str, runs: list[Any]) -> dict[str, Any]:
+        """A round-0 audit of ``head_sha``, scoped by the latest round-0 audit of an earlier head.
+
+        The scope is only provisional: the review falls back to a full audit when the earlier
+        head is unavailable or too much of the PR changed since (see ``incremental``).
+        """
+        plan: dict[str, Any] = {
             "round": 0,
             "scope": "full",
             "chain_id": f"pr-review-{number}-{head_sha}",
@@ -534,6 +642,21 @@ class PrFixerService:
             "parent_sha": None,
             "prior_report": None,
         }
+        for run in runs:
+            metadata = run.metadata
+            report = metadata.get("audit_report")
+            prior_head = str(metadata.get("head_sha") or "")
+            if (
+                metadata.get("review_round") == 0
+                and isinstance(report, dict)
+                and report.get("verdict") in {"clean", "findings"}
+                and prior_head
+                and prior_head != head_sha
+            ):
+                plan.update(scope="incremental", parent_run_id=run.run_id, parent_sha=prior_head,
+                            prior_report=report)
+                break
+        return plan
 
     def _finish_superseded_review(
         self, state: PrFixerRunState, new_sha: str
@@ -704,12 +827,20 @@ class PrFixerService:
             self.config.review_without_copilot
             and not unseen
             and _review_is_due(meta, self.config)
-            and not _has_copilot_review(meta)
+            # Copilot's review covers only the commit it reviewed; a later push needs ours.
+            and not _has_copilot_review(meta, head_sha)
             and review_plan is not None
         )
         if not review_only and self._fix_paused(meta):
             # CI and comment fixes are writes; with fixing paused only reviews may run.
             return {"meta": meta, "keys": keys, "skip": True, "skip_reason": "fix-paused"}
+        claimed_until = None if review_only else self._repair_claimed_until(number)
+        if claimed_until is not None:
+            # Whoever claimed the review repair is working on the branch; a CI or comment
+            # fix pushed now would race their commits. Resume when the claim ends.
+            _log(f"claim-wait pr={number} until={int(claimed_until)}")
+            self._schedule_resume(number, claimed_until - time.time() + 1, "repair-claimed")
+            return {"meta": meta, "keys": keys, "skip": True, "skip_reason": "repair-claimed"}
         fingerprint = hashlib.sha256("\0".join(sorted(keys)).encode()).hexdigest()[:16]
         workflow = "pr-review" if review_only else "pr-fixer"
         run_id = (
@@ -729,31 +860,26 @@ class PrFixerService:
             opened = float(pending["repair_opened_at"])
             claim_info = pending.get("repair_claim")
             if not claim_info:
-                slug = _pkg.repository_slug(self.project.repo)
                 try:
-                    pages = json.loads(_pkg._run(self.project.repo, "gh", "api", "--paginate",
-                                                "--slurp", f"repos/{slug}/issues/{number}/comments"))
-                    claim_info = repair_claim([c for page in pages for c in page], run_id, opened)
+                    claim_info = self._find_repair_claim(number, run_id, opened)
                 except (RuntimeError, ValueError, TypeError):
                     # Cannot establish ownership: retry on reconciliation instead of racing.
                     return {"meta": meta, "keys": keys, "skip": True}
                 if claim_info:
-                    self.state.update_run(workflow, run_id, metadata={"repair_claim": claim_info})
+                    self._record_repair_claim(number, run_id, claim_info)
                     pending = {**pending, "repair_claim": claim_info}
-                    self.state.record_event(workflow, run_id, "fixer", "repair_claimed", metadata=claim_info)
-                    _pkg._publish_pr_run_comment(
-                        self.project.repo, number, run_id, "repair-claimed",
-                        f"### 🤖 Repair claimed by {claim_info['login']}\n\n"
-                        "Dev-agents will wait for a push. If none arrives within 30 minutes of "
-                        "the claim, its fixer will resume.\n",
-                    )
             until = float(claim_info["expires_at"]) if claim_info else opened + self.config.review_claim_window_seconds
             if now < until:
+                self._schedule_resume(
+                    number, until - now + 1, "repair-claimed" if claim_info else "claim-window"
+                )
                 return {"meta": meta, "keys": keys, "skip": True}
         blocked_until = self._quota_blocked_until()
         if blocked_until is not None:
             # Claiming now would only fail, count an attempt and post a failure comment.
             _log(f"quota-wait pr={number} until={blocked_until.isoformat()}")
+            wait = (blocked_until - datetime.now(UTC)).total_seconds()
+            self._schedule_resume(number, wait + 30, "quota-reset")
             return {"meta": meta, "keys": keys, "skip": True}
         review_skill_path, _ = _review_skill(self.project.repo, self.config.review_skill)
         claim = self.state.claim_run(
@@ -1005,7 +1131,13 @@ A follow-up comment will report the outcome.
                 "review_report": report.get("review_report"), "review_report_valid": False,
                 "repair_pending": False, "own_commits": report.get("own_commits") or [],
             })
-            if report.get("review_fix_paused"):
+            if report.get("review_recurring"):
+                body = (
+                    f"### 🤖 Automatic fixing stopped\n\nFindings keep coming back in {report['review_recurring']} "
+                    "after each narrow repair, so dev-agents left the findings above for you. Your next push "
+                    "gets a fresh review.\n"
+                )
+            elif report.get("review_fix_paused"):
                 label = self.config.fix_pause_label
                 body = (
                     f"### 🤖 Fixing paused\n\nThe `{label}` label is set, so dev-agents left the findings "
@@ -1025,11 +1157,7 @@ A follow-up comment will report the outcome.
                                     metadata={"repair_pending": True})
             # Resume the fixer as soon as the claim window closes, rather than on the next
             # webhook or reconcile pass. Reconcile still covers a restart in between.
-            delay = self.config.review_claim_window_seconds + 1
-            timer = _pkg.Timer(delay, self._handle_reconciled, args=(number,))
-            timer.daemon = True
-            timer.start()
-            _log(f"repair-resume-scheduled pr={number} delay={delay}s")
+            self._schedule_resume(number, self.config.review_claim_window_seconds + 1, "claim-window")
             return {"started": False}
         if state.get("review_only"):
             superseded_head = state.get("report", {}).get("superseded_by")
@@ -1365,6 +1493,10 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                 # read-only audit, which must not push anything (see accept_provider).
                 fixer_started: list[bool] = []
                 gate_halted: list[bool] = []
+                # When the findings were posted: a claim counts from then (see claims.repair_claim).
+                claim_since: list[float] = []
+                # A claim that stopped the fixer; the run then waits for it like a claim-window claim.
+                claimed: list[dict[str, Any]] = []
                 fix_paused = self._fix_paused(meta)
 
                 def accept_provider(_provider: str, result: Any) -> bool:
@@ -1492,6 +1624,33 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                     )
                     _log(f"review-progress pr={number} elapsed_minutes={elapsed_seconds // 60}")
 
+                # A run waiting out its claim window, or one a restart cut off after its audit,
+                # reuses that audit (see audit_step), so it selects no new scope.
+                saved_run = self.state.get_run("pr-review", run_id) if review_only and run_id else None
+                reuses_audit = bool(saved_run and (
+                    saved_run.metadata.get("repair_pending") or saved_run.metadata.get("resume_interrupted_audit")))
+                # A repeat round-0 audit reviews only what changed since the earlier audited head
+                # when that is a small part of the PR; otherwise it is a full audit.
+                changed_files = (
+                    changed_since(worktree, parent_sha, original_head, f"origin/{base}")
+                    if review_only and review_round == 0 and parent_sha and original_head and not reuses_audit
+                    else None
+                )
+                # Where earlier audits of this PR kept finding defects after each repair.
+                recurring = recurring_areas(
+                    [run for run in self.state.list_runs("pr-review", limit=None, pull_request=number)
+                     if run.metadata.get("pull_request") == number],
+                    original_head,
+                ) if review_only else {}
+                if recurring and not reuses_audit:
+                    _log(f"review-recurring pr={number} areas={describe_areas(recurring)}")
+                if review_only and review_round == 0 and not reuses_audit:
+                    scope = "incremental" if changed_files else "full"
+                    _log(f"review-scope pr={number} scope={scope} changed_files={len(changed_files or [])}")
+                    record("start_provider", "review_scope_selected", scope=scope,
+                           parent_sha=parent_sha if changed_files else None,
+                           changed_files=changed_files or [])
+
                 def start_provider(state: _ProviderPassState) -> dict[str, Any]:
                     provider = state["providers"][state.get("index", 0)]
                     if provider == PR_FIX_PROVIDER:
@@ -1527,9 +1686,11 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                             conflicts,
                             run_id=run_id,
                             review_round=review_round,
-                            parent_sha=parent_sha,
-                            prior_report=prior_report,
+                            parent_sha=parent_sha if review_round or changed_files else None,
+                            prior_report=prior_report if review_round or changed_files else None,
                             review_skill=self.config.review_skill,
+                            changed_files=changed_files,
+                            recurring=recurring,
                         )
                         if review_only
                         else _prompt(worktree, number, keys, base, conflicts)
@@ -1549,7 +1710,10 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                     effort = state.get("review_effort") or state["effort"]
                     before_head = _pkg._run(worktree, "git", "rev-parse", "HEAD")
                     before_status = _pkg._run(worktree, "git", "status", "--porcelain")
-                    audit_path = log.with_suffix(".audit.json")
+                    # The fallback writes its own report, so Codex's (even one rejected as
+                    # invalid) stays on disk next to it.
+                    audit_path = log.with_suffix(
+                        ".audit.json" if provider == PR_FIX_PROVIDER else f".{provider}.audit.json")
                     schema_path = log.with_suffix(".audit.schema.json")
                     schema_path.write_text(audit_json_schema(), encoding="utf-8")
 
@@ -1573,7 +1737,15 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                     resuming = bool(saved and (
                         saved.metadata.get("repair_pending") or saved.metadata.get("resume_interrupted_audit")))
                     if resuming and saved:
-                        audit_path.write_text(json.dumps(saved.metadata["audit_report"]))
+                        saved_audit = dict(saved.metadata["audit_report"])
+                        # Audits saved before files carried a `review` line stay resumable
+                        # rather than being audited again.
+                        saved_audit["files"] = [
+                            {"review": "not recorded (audited before per-file review lines)", **item}
+                            if isinstance(item, dict) else item
+                            for item in saved_audit.get("files") or []
+                        ]
+                        audit_path.write_text(json.dumps(saved_audit))
                         try:
                             parse_audit_report(audit_path, initial=review_round == 0)
                         except ValueError:
@@ -1620,10 +1792,15 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                         fixes="none",
                     )
                     _log(f"audit-result {json.dumps(telemetry, sort_keys=True)}")
+                    # A resumed audit keeps the provider that actually wrote it.
+                    auditor_provider = (
+                        saved.metadata.get("auditor_provider") if resuming and saved
+                        else report.get("agent_provider")
+                    )
                     if run_id and self.state.get_run("pr-review", run_id):
                         self.state.update_run("pr-review", run_id, metadata={
                             "audit_report": audit.model_dump(), "audit_telemetry": telemetry,
-                            "audit_report_path": str(audit_path),
+                            "audit_report_path": str(audit_path), "auditor_provider": auditor_provider,
                         })
                         self.state.record_event("pr-review", run_id, "auditor", "audit_completed", metadata=telemetry)
                     # Incomplete coverage with concrete findings still gets those findings
@@ -1634,9 +1811,26 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                         return {"result": AgentResult(1, False)}
                     if audit.verdict == "clean":
                         return {"result": audit_result}
+                    # Another finding where earlier audits kept finding defects after each
+                    # repair: a further narrow repair would likely invite the next variant, so
+                    # stop for a person, with no claim window or fixer.
+                    hits = [] if resuming else recurring_hits(
+                        [finding.model_dump() for finding in audit.findings], recurring)
+                    if hits:
+                        gate_halted.append(True)
+                        report["review_recurring"] = describe_areas(hits)
+                        report["review_halted"] = (
+                            f"findings keep recurring in {describe_areas(hits)} after each repair; "
+                            "decide whether the approach needs to change")
+                        record("repair_gate", "recurring_findings", status="skipped",
+                               areas=[{"lens": lens, "path": path, "earlier_audits": recurring[(lens, path)]}
+                                      for lens, path in hits])
+                        _log(f"review-recurring-halt pr={number} areas={describe_areas(hits)}")
                     # Publish what the auditor found before any repair starts, so the PR shows
                     # the findings themselves rather than only that fixing is under way.
                     opened_at = time.time()
+                    saved_opened = saved.metadata.get("repair_opened_at") if resuming and saved else None
+                    claim_since.append(float(saved_opened) if saved_opened else opened_at)
                     if not resuming and run_id and self.state.get_run("pr-review", run_id):
                         _pkg._publish_pr_run_comment(
                             self.project.repo, number, run_id, "review-findings",
@@ -1646,9 +1840,12 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                                 claim_window_seconds=self.config.review_claim_window_seconds,
                                 fix_paused_label=self.config.fix_pause_label if fix_paused else None,
                                 repo_slug=self._repo_slug(),
+                                fix_stopped=describe_areas(hits) if hits else None,
                                 **self._agent_identity(report),
                             ),
                         )
+                    if hits:
+                        return {"result": AgentResult(1, False)}
                     if (not resuming and run_id and self.config.review_claim_window_seconds
                             and not fix_paused
                             and self.state.get_run("pr-review", run_id)):
@@ -1682,6 +1879,16 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                         report["review_halted"] = f"fixing paused by the {self.config.fix_pause_label} label; findings retained"
                         report["review_fix_paused"] = True
                         record("repair_gate", "fix_paused", status="skipped", label=self.config.fix_pause_label)
+                        return {"result": AgentResult(1, False)}
+                    # A claim can arrive after the claim window, while this run queued for a
+                    # worktree slot or resumed its audit: check once more before writing.
+                    claim = self._poll_repair_claim(number, run_id, claim_since)
+                    if claim:
+                        claimed.append(claim)
+                        gate_halted.append(True)
+                        report["repair_pending"] = True
+                        record("repair_gate", "repair_not_started", status="skipped", claimed_by=claim.get("login"))
+                        self._record_repair_claim(number, str(run_id), claim, opened_at=claim_since[-1])
                         return {"result": AgentResult(1, False)}
                     repairs = _review_repairs_used(
                         self.state.list_runs("pr-review", limit=None, pull_request=number), number, run_id
@@ -1718,19 +1925,49 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                     if time.monotonic() >= deadline:
                         report.update(report_valid=False, report_error="run budget expired before repair")
                         return {"result": AgentResult(1, True)}
-                    result = run_agent(
-                        provider,
-                        state["prompt"],
-                        cwd=worktree,
-                        log_path=log,
-                        timeout_seconds=max(1.0, deadline - time.monotonic()),
-                        heartbeat_seconds=self.config.heartbeat_seconds,
-                        reasoning_effort=effort,
-                        model=model,
-                        on_progress=on_progress,
-                        cancel_event=self.cancel_events.get(number),
-                        last_message_path=final_message,
-                    )
+                    cancel = self.cancel_events.get(number) or Event()
+                    fixer_done = Event()
+                    if review_only and run_id and claim_since:
+                        # A person who claims the repair while the fixer runs gets the branch:
+                        # stop the fixer rather than race their commits with its push.
+                        def watch_for_claim() -> None:
+                            while not fixer_done.wait(CLAIM_POLL_SECONDS):
+                                claim = self._poll_repair_claim(number, run_id, claim_since)
+                                if claim:
+                                    claimed.append(claim)
+                                    cancel.set()
+                                    return
+
+                        _pkg.Thread(target=watch_for_claim, daemon=True, name=f"claim-watch-{number}").start()
+                    try:
+                        result = run_agent(
+                            provider,
+                            state["prompt"],
+                            cwd=worktree,
+                            log_path=log,
+                            timeout_seconds=max(1.0, deadline - time.monotonic()),
+                            heartbeat_seconds=self.config.heartbeat_seconds,
+                            reasoning_effort=effort,
+                            model=model,
+                            on_progress=on_progress,
+                            cancel_event=cancel,
+                            last_message_path=final_message,
+                        )
+                    finally:
+                        fixer_done.set()
+                    if claimed and run_id:
+                        gate_halted.append(True)
+                        report["repair_pending"] = True
+                        # A person's decision, not a failed repair: it does not use up the budget.
+                        current = self.state.get_run("pr-review", run_id)
+                        attempts = int(current.metadata.get("review_repair_attempts", 1)) if current else 1
+                        self.state.update_run("pr-review", run_id, metadata={
+                            "review_repair_attempts": max(0, attempts - 1)})
+                        record("fixer", "fixer_stopped", status="skipped", claimed_by=claimed[0].get("login"),
+                               returncode=result.returncode)
+                        self._record_repair_claim(number, run_id, claimed[0], fixer_stopped=True,
+                                                  opened_at=claim_since[-1])
+                        return {"result": AgentResult(1, False)}
                     if review_only:
                         fixer_telemetry = {
                             "stage": "fixer", "run_id": run_id, "pr_number": number,
@@ -1820,37 +2057,53 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
         return succeeded, report
 
     def _auto_merge_eligible(self, meta: dict[str, Any], keys: list[str]) -> bool:
+        return self._auto_merge_blocker(meta, keys) is None
+
+    def _auto_merge_blocker(self, meta: dict[str, Any], keys: list[str]) -> str | None:
+        """Return the first condition that keeps this PR from auto-merge, or None."""
         labels = {label["name"].lower() for label in meta.get("labels", [])}
         checks = meta.get("checks", [])
         resume_label = self.config.external_agent_resume_label.strip().lower()
         if _external_agent_commit(meta, self.config) and resume_label not in labels:
-            return False
+            return "external-agent-commit"
         if self.config.auto_merge_issue_fixes_only and not _is_issue_fix_pr(meta):
-            return False
+            return "not-an-issue-fix"
         if not checks:
-            return False
-        return (
-            meta.get("state") == "OPEN"
-            and meta.get("baseRefName") == self.config.base_branch
-            and not meta.get("isDraft")
-            and "paused" not in labels
-            and self._hold_label(meta) is None
-            # Someone is still working on the branch by hand.
-            and not self._fix_paused(meta)
-            and meta.get("mergeable") == "MERGEABLE"
-            and meta.get("reviewDecision") != "CHANGES_REQUESTED"
-            and not any(
-                item.get("bucket") == "pending"
-                or item.get("state") in {"PENDING", "IN_PROGRESS", "QUEUED"}
-                for item in meta.get("checks", [])
-            )
-            and not any(
-                item.get("bucket") == "fail"
-                or item.get("state") in {"FAILURE", "ERROR", "CANCELLED"}
-                for item in checks
-            )
-            and not any(not key.startswith("comment:") for key in keys)
-        )
+            return "no-checks"
+        if meta.get("state") != "OPEN":
+            return f"state={meta.get('state')}"
+        if meta.get("baseRefName") != self.config.base_branch:
+            return f"base={meta.get('baseRefName')}"
+        if meta.get("isDraft"):
+            return "draft"
+        if "paused" in labels:
+            return "label=paused"
+        hold = self._hold_label(meta)
+        if hold is not None:
+            return f"hold-label={hold}"
+        # Someone is still working on the branch by hand.
+        if self._fix_paused(meta):
+            return "fix-paused"
+        if meta.get("mergeable") != "MERGEABLE":
+            return f"mergeable={meta.get('mergeable')}"
+        if meta.get("reviewDecision") == "CHANGES_REQUESTED":
+            return "changes-requested"
+        pending = [
+            str(item.get("name")) for item in checks
+            if item.get("bucket") == "pending" or item.get("state") in {"PENDING", "IN_PROGRESS", "QUEUED"}
+        ]
+        if pending:
+            return f"pending-checks={','.join(pending)}"
+        failing = [
+            str(item.get("name")) for item in checks
+            if item.get("bucket") == "fail" or item.get("state") in {"FAILURE", "ERROR", "CANCELLED"}
+        ]
+        if failing:
+            return f"failing-checks={','.join(failing)}"
+        feedback = [key for key in keys if not key.startswith("comment:")]
+        if feedback:
+            return f"open-feedback={','.join(feedback)}"
+        return None
 
     def _ensure_auto_merge(self, number: int) -> None:
         """Request and verify GitHub auto-merge for an eligible PR head.
@@ -1870,12 +2123,35 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
             _log(f"auto-merge-already-requested pr={number}")
             return
         meta = self._lift_fix_pause_after_clean_review(number, meta)
-        if not self._auto_merge_eligible(meta, keys):
+        blocker = self._auto_merge_blocker(meta, keys)
+        if blocker is not None:
+            # The sweep re-checks every few minutes: log a reason once, not on every pass.
+            if self.merge_blockers.get(number) != blocker:
+                self.merge_blockers[number] = blocker
+                _log(f"auto-merge-not-eligible pr={number} reason={blocker!r}")
             return
-        if self.config.review_without_copilot and not _has_copilot_review(meta):
+        self.merge_blockers.pop(number, None)
+        # Review threads nobody has handled yet: the fixer takes them on its next run.
+        unhandled = self.state.unprocessed_feedback(
+            "pr-fixer", str(number), [key for key in keys if key.startswith("comment:")])
+        if unhandled:
+            _log(f"auto-merge-deferred pr={number} reason=unhandled-review-comments count={len(unhandled)}")
+            return
+        requested_at = meta.get("copilotReviewRequestedAt")
+        if requested_at:
+            waited = (datetime.now(UTC) - datetime.fromisoformat(str(requested_at))).total_seconds()
+            if waited < COPILOT_REVIEW_WAIT_SECONDS:
+                # Its review webhook re-checks the merge; the timer covers a review that never comes.
+                _log(f"auto-merge-deferred pr={number} reason=copilot-review-pending waited={int(waited)}s")
+                self._schedule_resume(number, COPILOT_REVIEW_WAIT_SECONDS - waited + 1, "copilot-review")
+                return
+        if self.config.review_without_copilot and not _has_copilot_review(meta, str(meta.get("headRefOid"))):
             head_sha = str(meta.get("headRefOid", "unknown"))
             if not self._has_completed_internal_review(number, head_sha):
                 _log(f"auto-merge-deferred pr={number} reason=internal-review-required")
+                return
+            if self._fallback_cleared_head(number, head_sha) and meta.get("reviewDecision") != "APPROVED":
+                self._announce_fallback_merge_hold(number, head_sha)
                 return
 
         head_sha = str(meta.get("headRefOid", "unknown"))
@@ -1919,6 +2195,37 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
             metadata={"requested": True},
         )
         _log(f"auto-merge-requested pr={number} mode=squash head={head_sha[:12]}")
+
+    def _fallback_cleared_head(self, number: int, head_sha: str) -> bool:
+        """Whether the clean review covering ``head_sha`` was audited by a fallback provider.
+
+        Fallback audits have come back clean about twice as often as the primary's, with a
+        sixth of its findings, so their clean verdict alone does not enable auto-merge. Runs
+        audited before the provider was recorded count as the primary's.
+        """
+        covering = [
+            run for run in self.state.list_runs("pr-review", limit=None, pull_request=number)
+            if run.status == "completed"
+            and (run.run_id == f"pr-review-{number}-{head_sha}"
+                 or run.metadata.get("review_exhausted_head_sha") == head_sha)
+        ]
+        providers = {run.metadata.get("auditor_provider") for run in covering} - {None}
+        return bool(providers - {PR_FIX_PROVIDER})
+
+    def _announce_fallback_merge_hold(self, number: int, head_sha: str) -> None:
+        """Explain once per head why auto-merge waits, without a comment per webhook."""
+        _log(f"auto-merge-deferred pr={number} reason=fallback-review head={head_sha[:12]}")
+        key = f"fallback-merge-hold:{head_sha}"
+        if not self.state.unprocessed_feedback("pr-fixer", str(number), [key]):
+            return
+        _pkg._publish_pr_run_comment(
+            self.project.repo, number, f"pr-review-{number}-{head_sha}", "fallback-merge-hold",
+            f"### 🤖 Auto-merge held\n\nThe clean review of `{head_sha[:12]}` came from the fallback "
+            f"auditor (`{self.config.fallback_provider}`), not `{PR_FIX_PROVIDER}`, so dev-agents will not "
+            "merge on it alone. Approve the PR to let auto-merge go ahead, merge it yourself, or push a "
+            "new commit for a fresh review.\n",
+        )
+        self.state.mark_feedback_processed("pr-fixer", str(number), [key])
 
     def _lift_fix_pause_after_clean_review(self, number: int, meta: dict[str, Any]) -> dict[str, Any]:
         """Remove the fix-pause label once a clean review covers the current head.

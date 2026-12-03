@@ -71,6 +71,12 @@ def _signature_valid(body: bytes, received: str | None, secret: str) -> bool:
     return received is not None and hmac.compare_digest(received, expected)
 
 
+def _gating_labels(config: PrFixerConfig) -> set[str]:
+    """PR labels whose addition or removal changes whether automation may act."""
+    names = ["paused", config.fix_pause_label, config.external_agent_resume_label, *config.hold_labels]
+    return {name.strip().lower() for name in names if name.strip()}
+
+
 def _degodify_candidate(payload: dict[str, Any]) -> DegodifyFile | None:
     candidate = payload.get("candidate")
     if not isinstance(candidate, dict) or not isinstance(candidate.get("path"), str):
@@ -482,9 +488,21 @@ def serve(project_name: str, project: ProjectConfig, config: PrFixerConfig) -> N
                 and project.copy_review is not None
                 and is_answer_merge(pull, project.copy_review)
             )
+            # Adding or removing a label that gates automation changes what the PR may do
+            # next; acting on it here saves waiting for the next reconcile pass.
+            gating_label_change = (
+                event == "pull_request"
+                and action in {"labeled", "unlabeled"}
+                and str(payload.get("label", {}).get("name", "")).strip().lower()
+                in _gating_labels(config)
+            )
             if (
                 payload.get("repository", {}).get("full_name") != project.github
-                or (action not in _ACTIONS.get(event, set()) and not answer_copy_merge)
+                or (
+                    action not in _ACTIONS.get(event, set())
+                    and not answer_copy_merge
+                    and not gating_label_change
+                )
                 or not isinstance(number, int)
             ):
                 _log(

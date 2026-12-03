@@ -39,3 +39,19 @@ def test_unavailable_or_over_budget_guidance_is_reported(tmp_path: Path) -> None
     bundled = bundle_markdown(tmp_path, entry, max_bytes=100)
     assert "missing.md" in bundled
     assert "large.md (bundle limit reached)" in bundled
+
+
+def test_depth_limit_lists_distant_guidance_with_its_referencing_line(tmp_path: Path) -> None:
+    entry = tmp_path / "SKILL.md"
+    entry.write_text("Apply [style](docs/style.md) and [tokens](docs/tokens.md).")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/style.md").write_text("Style rules.\n- [Colours](colours.md): semantic colour tokens\n[tokens](tokens.md)")
+    (tmp_path / "docs/colours.md").write_text("COLOUR TABLE")
+    (tmp_path / "docs/tokens.md").write_text("TOKEN RULES")
+    bundled = bundle_markdown(tmp_path, entry, max_depth=1)
+    assert "Style rules." in bundled
+    # Reached at depth 2 through style.md but also linked from the entry: breadth first inlines it.
+    assert "TOKEN RULES" in bundled
+    assert "COLOUR TABLE" not in bundled
+    assert "- docs/colours.md (referenced in docs/style.md: - [Colours](colours.md): semantic colour tokens)" in bundled
+    assert "COLOUR TABLE" in bundle_markdown(tmp_path, entry)

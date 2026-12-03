@@ -40,6 +40,11 @@ class AuditFile(BaseModel):
 
     path: str = Field(min_length=1)
     description: str = Field(min_length=1, description="What this PR changes in the file, in one short phrase.")
+    review: str = Field(
+        min_length=1,
+        description="What was checked in this file and the result: the paths or lenses traced and why "
+        "they hold, or the location of the finding that covers it.",
+    )
 
 
 class AuditReport(BaseModel):

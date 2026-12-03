@@ -58,7 +58,7 @@ FINDING = {
 
 def audit_report() -> str:
     return json.dumps({
-        "summary": "Changes the feature branch.", "files": [{"path": "feature.txt", "description": "Adds the branch"}],
+        "summary": "Changes the feature branch.", "files": [{"path": "feature.txt", "description": "Adds the branch", "review": "Traced the branch; no defect"}],
         "verdict": "findings", "findings": [FINDING], "categories_checked": sorted(AUDIT_LENSES),
         "checks": [{"category": c, "status": "finding" if c == "security-privacy" else "pass", "evidence": "Traced"}
                    for c in sorted(AUDIT_LENSES)],
@@ -66,9 +66,9 @@ def audit_report() -> str:
     })
 
 
-@pytest.mark.parametrize("crash_in", ["fixer", "auditor"])
+@pytest.mark.parametrize(("crash_in", "legacy_audit"), [("fixer", False), ("fixer", True), ("auditor", False)])
 def test_a_review_cut_off_by_a_restart_resumes_from_its_finished_audit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_in: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash_in: str, legacy_audit: bool,
 ) -> None:
     origin, repo, head = setup_repository(tmp_path)
     config = PrFixerConfig(state_path=tmp_path / "state.db", worktree_dir=tmp_path / "worktrees",
@@ -113,6 +113,12 @@ def test_a_review_cut_off_by_a_restart_resumes_from_its_finished_audit(
     with pytest.raises(Restart):
         service._fix(42, "feature", [], review_only=True, meta=meta, run_id=run_id)
 
+    if legacy_audit:
+        # Saved before audits carried per-file `review` lines: it must still resume.
+        saved = json.loads(audit_report())
+        saved["files"] = [{"path": "feature.txt", "description": "Adds the branch"}]
+        service.state.update_run("pr-review", run_id, metadata={"audit_report": saved})
+
     # The next daemon start finds the claim's worker gone and fails the run as interrupted.
     restarted = PrFixerService("demo", service.project, config)
     monkeypatch.setattr("dev_agents.runtime.state._worker_is_alive", lambda _metadata: False)
@@ -124,6 +130,8 @@ def test_a_review_cut_off_by_a_restart_resumes_from_its_finished_audit(
     succeeded, report = restarted._fix(42, "feature", [], review_only=True, meta=meta, run_id=run_id)
 
     assert succeeded and report["review_report"]["verdict"] == "findings"
+    # The provider that wrote the audit is kept, also when the audit is resumed.
+    assert restarted.state.get_run("pr-review", run_id).metadata["auditor_provider"] == "codex"
     events = [(event.node, event.event) for event in restarted.state.list_run_events("pr-review", run_id)]
     record = restarted.state.get_run("pr-review", run_id)
     if crash_in == "fixer":
@@ -131,6 +139,8 @@ def test_a_review_cut_off_by_a_restart_resumes_from_its_finished_audit(
         assert calls == ["auditor", "fixer", "fixer"]
         assert ("auditor", "audit_resumed") in events
         assert record.metadata["review_repair_attempts"] == 2
+        # Only the audit that ran chose a scope; the resumed one reuses it.
+        assert events.count(("start_provider", "review_scope_selected")) == 1
     else:
         # No finished audit to resume from: the retry audits again.
         assert calls == ["auditor", "auditor", "fixer"]

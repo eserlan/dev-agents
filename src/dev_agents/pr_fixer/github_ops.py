@@ -43,12 +43,12 @@ def _feedback(repo: Path, number: int) -> tuple[dict[str, Any], list[str]]:
             "view",
             str(number),
             "--json",
-            "number,author,headRefName,headRefOid,baseRefName,state,isDraft,labels,mergeable,mergeStateStatus,reviewDecision,reviews,commits,autoMergeRequest,url,body",
+            "number,author,headRefName,headRefOid,baseRefName,state,isDraft,labels,mergeable,mergeStateStatus,reviewDecision,reviews,commits,autoMergeRequest,url,body,statusCheckRollup",
         )
     )
     slug = _pkg.repository_slug(repo)
     owner, name = slug.split("/", 1)
-    threads_query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){closingIssuesReferences(first:10){nodes{labels(first:50){nodes{name}}}} reviewThreads(first:100){nodes{isResolved comments(first:1){nodes{databaseId}}}}}}}"
+    threads_query = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){closingIssuesReferences(first:10){nodes{labels(first:50){nodes{name}}}} reviewThreads(first:100){nodes{isResolved comments(first:1){nodes{databaseId}}}} reviewRequests(first:20){nodes{requestedReviewer{... on Bot{login} ... on User{login}}}} timelineItems(last:50,itemTypes:[REVIEW_REQUESTED_EVENT]){nodes{... on ReviewRequestedEvent{createdAt requestedReviewer{... on Bot{login} ... on User{login}}}}}}}}"
     threads = json.loads(
         _pkg._run(
             repo,
@@ -65,7 +65,9 @@ def _feedback(repo: Path, number: int) -> tuple[dict[str, Any], list[str]]:
             f"number={number}",
         )
     )
-    checks = _pull_request_checks(repo, number)
+    checks = _settle_stale_pending_checks(
+        _pull_request_checks(repo, number), meta.pop("statusCheckRollup", None) or []
+    )
     for check in checks:
         if check.get("bucket") == "fail" or check.get("state") == "FAILURE":
             run_id = re.search(r"/runs/(\d+)", check.get("link", ""))
@@ -83,6 +85,7 @@ def _feedback(repo: Path, number: int) -> tuple[dict[str, Any], list[str]]:
             if label.get("name")
         }
     )
+    meta["copilotReviewRequestedAt"] = _pending_copilot_request(pull_request)
     nodes = (pull_request.get("reviewThreads") or {}).get("nodes", [])
     keys = [
         f"comment:{item['comments']['nodes'][0]['databaseId']}"
@@ -143,6 +146,40 @@ def _pull_request_checks(repo: Path, number: int) -> list[dict[str, Any]]:
     checks = json.loads(raw)
     if not isinstance(checks, list) or not all(isinstance(item, dict) for item in checks):
         raise RuntimeError("gh pr checks returned an invalid JSON payload")
+    return checks
+
+
+#: ``gh pr checks`` buckets for a check run's conclusion.
+_CONCLUSION_BUCKETS = {
+    "SUCCESS": "pass",
+    "NEUTRAL": "pass",
+    "SKIPPED": "skipping",
+    "CANCELLED": "cancel",
+}
+
+
+def _settle_stale_pending_checks(
+    checks: list[dict[str, Any]], rollup: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Take the conclusion of a check that GitHub left marked as running.
+
+    GitHub sometimes records a conclusion and completion time on a check run but never moves
+    its status off ``IN_PROGRESS``. ``gh pr checks`` reports it as pending for good, while the
+    merge state and branch protection already count its conclusion. Without this, auto-merge
+    waits forever on a check that has finished.
+    """
+    concluded = {
+        (str(item.get("workflowName") or ""), str(item.get("name") or "")): str(item["conclusion"]).upper()
+        for item in rollup
+        if item.get("__typename") == "CheckRun" and item.get("conclusion") and item.get("completedAt")
+    }
+    for check in checks:
+        if check.get("bucket") != "pending":
+            continue
+        conclusion = concluded.get((str(check.get("workflow") or ""), str(check.get("name") or "")))
+        if conclusion:
+            check["state"] = conclusion
+            check["bucket"] = _CONCLUSION_BUCKETS.get(conclusion, "fail")
     return checks
 
 
@@ -322,10 +359,37 @@ def _review_handoff_agent(meta: dict[str, Any], config: PrFixerConfig) -> str | 
     return None
 
 
-def _has_copilot_review(meta: dict[str, Any]) -> bool:
-    """Return whether GitHub has a submitted review from a Copilot account."""
+def _pending_copilot_request(pull_request: dict[str, Any]) -> str | None:
+    """When a still-pending Copilot review was last requested, if one is pending.
+
+    Without Copilot quota GitHub makes no request at all, so a pending request means a review
+    is on its way (they arrive within about ten minutes).
+    """
+    def login(node: Any) -> str:
+        reviewer = (node or {}).get("requestedReviewer") or {}
+        return str(reviewer.get("login") or "").lower()
+
+    pending = [login(node) for node in (pull_request.get("reviewRequests") or {}).get("nodes") or []]
+    if not any("copilot" in name for name in pending):
+        return None
+    requested = [
+        str(node.get("createdAt"))
+        for node in (pull_request.get("timelineItems") or {}).get("nodes") or []
+        if "copilot" in login(node) and node.get("createdAt")
+    ]
+    return max(requested, default=None)
+
+
+def _has_copilot_review(meta: dict[str, Any], head_sha: str | None = None) -> bool:
+    """Return whether GitHub has a submitted review from a Copilot account.
+
+    With ``head_sha``, only a review of that commit counts: a review of an earlier commit
+    says nothing about what was pushed after it.
+    """
     for review in meta.get("reviews", []):
         if not isinstance(review, dict):
+            continue
+        if head_sha is not None and (review.get("commit") or {}).get("oid") != head_sha:
             continue
         author = review.get("author")
         login = author.get("login", "") if isinstance(author, dict) else str(author or "")

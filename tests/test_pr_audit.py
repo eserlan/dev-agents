@@ -5,12 +5,12 @@ import pytest
 
 from dev_agents.pr_fixer.audit import AUDIT_LENSES, compare_reference_comments, parse_audit_report
 
-SUMMARY = {"summary": "Adds a feature.", "files": [{"path": "feature.txt", "description": "Adds the feature"}]}
+SUMMARY = {"summary": "Adds a feature.", "files": [{"path": "feature.txt", "description": "Adds the feature", "review": "Traced the new branch; no defect"}]}
 
 
 def payload() -> dict:
     return {
-        "summary": "Adds a feature.", "files": [{"path": "feature.txt", "description": "Adds the feature"}],
+        "summary": "Adds a feature.", "files": [{"path": "feature.txt", "description": "Adds the feature", "review": "Traced the new branch; no defect"}],
         "verdict": "clean", "findings": [], "categories_checked": sorted(AUDIT_LENSES),
         "checks": [{"category": category, "status": "pass", "evidence": "Inspected the affected execution path"}
                    for category in sorted(AUDIT_LENSES)], "limitations": [],
@@ -123,4 +123,17 @@ def test_blocking_findings_require_contract_and_regression_evidence(tmp_path: Pa
     del finding[missing]
     path.write_text(json.dumps(value))
     with pytest.raises(ValueError):
+        parse_audit_report(path, initial=True)
+
+
+def test_every_changed_file_must_be_closed_with_what_was_checked(tmp_path: Path) -> None:
+    path = tmp_path / "audit.json"
+    value = payload()
+    value["files"][0]["review"] = ""
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="review"):
+        parse_audit_report(path, initial=True)
+    del value["files"][0]["review"]
+    path.write_text(json.dumps(value))
+    with pytest.raises(ValueError, match="review"):
         parse_audit_report(path, initial=True)

@@ -65,7 +65,7 @@ def test_review_effort_applies_to_auditor_but_not_fixer(tmp_path: Path, monkeypa
             calls.append(("auditor", kwargs.get("reasoning_effort")))
             output.write_text(json.dumps({
                 "summary": "Changes the feature branch.",
-                "files": [{"path": "feature.txt", "description": "Adds the new branch"}],
+                "files": [{"path": "feature.txt", "description": "Adds the new branch", "review": "Traced the new branch; no defect"}],
                 "verdict": "findings",
                 "findings": [{
                     "severity": "high", "confidence": "high", "category": "security-privacy",
@@ -152,7 +152,7 @@ def test_auditor_and_fixer_are_separate_and_fail_closed(tmp_path: Path, monkeypa
             }]
             audit = {
                 "summary": "Changes the feature branch.",
-                "files": [{"path": "feature.txt", "description": "Adds the new branch"}],
+                "files": [{"path": "feature.txt", "description": "Adds the new branch", "review": "Traced the new branch; no defect"}],
                 "verdict": "findings" if findings else "clean", "findings": findings,
                 "categories_checked": sorted(AUDIT_LENSES),
                 "checks": [{"category": c, "status": "finding" if c == "security-privacy" and findings else "pass", "evidence": "Traced changed path"} for c in sorted(AUDIT_LENSES)],
@@ -272,11 +272,11 @@ def test_auditor_and_fixer_are_separate_and_fail_closed(tmp_path: Path, monkeypa
         assert "accessibility: Contrast tokens were not resolvable" in dict(comments)["review-findings"]
     if mode == "claim_wait":
         assert report["repair_pending"]
-        scheduled: list[tuple[float, tuple[int, ...]]] = []
+        scheduled: list[float] = []
 
         class FakeTimer:
-            def __init__(self, delay: float, _target: object, args: tuple[int, ...]) -> None:
-                scheduled.append((delay, args))
+            def __init__(self, delay: float, _target: object) -> None:
+                scheduled.append(delay)
                 self.daemon = False
 
             def start(self) -> None:
@@ -286,7 +286,7 @@ def test_auditor_and_fixer_are_separate_and_fail_closed(tmp_path: Path, monkeypa
         service._finalize({"number": 42, "claimed": True, "review_only": True,
                            "workflow": "pr-review", "run_id": run_id, "report": report})
         assert service.state.get_run("pr-review", run_id).status == "waiting"
-        assert scheduled == [(service.config.review_claim_window_seconds + 1, (42,))]
+        assert scheduled == [service.config.review_claim_window_seconds + 1]
         opened = service.state.get_run("pr-review", run_id).metadata["repair_opened_at"]
         meta.update(headRefName="feature", state="OPEN", baseRefName="staging",
                     mergeable="MERGEABLE", labels=[], reviews=[], checks=[])
