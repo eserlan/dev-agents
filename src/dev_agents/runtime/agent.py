@@ -182,6 +182,13 @@ def _unpack_claude_output(
         return
     message = str(payload.get("result") or "")
     stream.write(f"{message}\n")
+    # Codex prints its token total in the log; keep Claude's run statistics there too, so the
+    # depth of a run (turns, tokens, denied tools) can be compared across providers.
+    stats = {key: payload.get(key) for key in (
+        "num_turns", "duration_ms", "usage", "total_cost_usd", "permission_denials", "is_error",
+    ) if key in payload}
+    if stats:
+        stream.write(f"=== claude run stats {json.dumps(stats, sort_keys=True)} ===\n")
     if last_message_path is not None:
         output = payload.get("structured_output") if structured else None
         last_message_path.write_text(

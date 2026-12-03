@@ -76,7 +76,20 @@ new pushes or daemon restarts. Human adjudication is required. There is no autom
 operator must deliberately clear the halted metadata and repair-attempt history to authorize a
 fresh budget. Previously saved audits without the new required evidence fields must be re-audited.
 
+Findings that keep coming back in one place also stop automatic repair. An area is a lens and a
+file (the start of the finding's `location`). Once audits of two earlier heads of the PR reported
+findings in an area, the next audit's prompt lists it and asks the auditor whether the approach
+itself is the defect. If so, the auditor reports one finding naming the design change rather than
+one finding per variant. A finding in that area halts the review straight away: there is no claim
+window, fixer or fallback, the findings comment says automatic fixing stopped, and the run records a
+`recurring_findings` event. As with other halts, a person's next push gets a fresh review. This
+exists because PR #5313 on Codex-Cryptica went through 17 audits overnight: each narrow fix to a
+Markdown heading filter for private content was followed by an audit that found another variant.
+
 ## Pausing a PR
+
+Adding or removing `paused`, `pause:fix`, the external-agent resume label or a hold label on a
+PR takes effect straight away (label changes arrive with the **Pull requests** webhook event).
 
 - `paused` stops all PR automation: no reviews, no fixes, no auto-merge.
 - `pause:fix` (`fix_pause_label`) is for a PR someone is working on by hand. Reviews still run and
@@ -96,6 +109,7 @@ For the issue fixer, that means while every provider it is configured with is bl
 count no failed attempt and post no comment. Failures during the block never apply the `paused`
 label, and an issue run hit by the limit is not handed off to another model on the same account.
 If the message gives no reset time, the block lasts one hour.
+A PR skipped this way is handled again shortly after the reset time.
 
 ## Claude fallback
 
@@ -142,6 +156,16 @@ the configured log files, not in SQLite.
 With `auto_merge: true`, each handled pull-request event and reconciliation pass independently
 refreshes merge readiness after feedback processing. Auto-merge is deferred until GitHub reports at
 least one check, no pending or failing checks, a clean mergeable PR, and no actionable feedback.
+Review threads hold the merge until the fixer has handled them (they may stay unresolved after
+that), and a requested Copilot review holds it for up to 30 minutes (`COPILOT_REVIEW_WAIT_SECONDS`).
+Feedback that arrives while a run is busy queues a rerun that collects it before the merge check.
+When a PR is not eligible, the daemon logs `auto-merge-not-eligible pr=<n> reason=<first blocker>`
+once per change of reason, so the five-minute reconcile pass does not repeat it.
+
+GitHub occasionally leaves a check run's status at `IN_PROGRESS` after recording its conclusion;
+`gh pr checks` then reports it as pending for good, while the merge state already counts it. For a
+check `gh pr checks` lists as pending, the daemon takes the conclusion from the PR's
+`statusCheckRollup` when it has one (PR #5464).
 
 For a project that should auto-merge only daemon-created issue fixes, set both
 `auto_merge: true` and `auto_merge_issue_fixes_only: true`. The daemon then requires the hidden
@@ -155,16 +179,24 @@ GitHub set `autoMergeRequest` (or merged the PR) and records the result.
 
 After posting findings, dev-agents waits at least `review_claim_window_seconds` (default 60)
 before repairing them. An active external process can post `/dev-agents claim <run-id>` as a
-standalone PR comment any time after the findings, until the repair actually starts; reconciliation
-may start it well after the window closes, and a claim posted before then still counts. Only owners, members and collaborators can claim work. The first
-valid claim pauses repairs until 30 minutes after the claim. Repeated comments do not renew it.
-If the head advances, the new revision gets a fresh review; otherwise reconciliation resumes
-the saved audit's repairs when the claim expires. Waiting survives restarts and releases the
+standalone PR comment any time after the findings. The repair gate checks for one again just before
+the fixer starts (a run can queue for a worktree slot well after the window closes), and a running
+fixer checks every 30 seconds (`CLAIM_POLL_SECONDS`); a claim stops it, does not count against the
+repair budget, and the run waits for the claim like one made within the window. GitHub sends no
+webhook for PR comments to the daemon, hence the polling. Only owners, members and collaborators can claim work. The first
+valid claim pauses repairs until 30 minutes after the claim; repeated comments do not renew it.
+CI-failure and comment fixes on the PR wait as well, during the claim window and the claim, so they
+cannot push over the claimer's work.
+If the head advances, the new revision gets a fresh review; otherwise the saved audit's repairs
+resume when the claim expires. The daemon sets a timer for the end of the window, and of a claim, so repairs resume on time
+rather than on the next reconcile pass. Waiting survives restarts (reconciliation resumes it) and releases the
 worktree. Set the window to zero
 for immediate repairs. The old attribution-based handoff settings no longer control repairs.
 
 With `review_without_copilot: true` (the default), an open, non-draft PR targeting the configured
-base branch is checked for a submitted Copilot review. If none exists, the daemon runs an independent
+base branch is checked for a submitted Copilot review of its current head. A Copilot review of an
+earlier commit does not count, since it says nothing about what was pushed after it (PR #5422 merged
+the fix for Copilot's comments unreviewed). If none exists, the daemon runs an independent
 read-only auditor, even when GitHub has not reported any checks yet. The auditor inspects general
 defects and the target repository's project-specific review skill: the repository-relative
 `review_skill` path when configured (for example `.agent/skills/bear-skill/SKILL.md`), otherwise
@@ -173,7 +205,14 @@ repositories). A configured path that does not exist is not replaced by a fallba
 runs the general lenses only. Only valid, evidence-backed findings are handed to
 a separate fixer for repairs, tests, commits and pushes in the isolated worktree. A clean audit runs
 no fixer; malformed or incomplete audits cannot qualify as clean. Auto-merge requires
-at least one completed successful check. A review chain allows one full initial review and, only
+at least one completed successful check. A clean verdict from the fallback auditor does not enable
+auto-merge on its own: fallback audits came back clean about twice as often as the primary's, with
+a sixth of its findings. The PR gets one "Auto-merge held" comment per head and merges once a
+person approves it; a new push gets a fresh review. Run metadata records the `auditor_provider`.
+The fallback writes its report to `<log>.<provider>.audit.json`, so the primary's
+`<log>.audit.json` stays on disk when the fallback ran because that report was rejected. A report
+is rejected when, for example, it says `clean` while a check is `unverified`. The prompt states
+that rule and that a nonblocking weakness the auditor did establish keeps its check at `pass`. A review chain allows one full initial review and, only
 when that review pushes a fix, a targeted post-fix verification of the resulting diff and prior
 findings. If that verification itself pushes a fix without a `clean` verdict, the new head has
 still not been reviewed, so one more targeted round runs (`MAX_INTERNAL_REVIEW_ROUNDS = 3` reviews
@@ -181,14 +220,24 @@ in total: one full and up to two targeted). Auto-merge only accepts a `clean` ve
 that extra round such a PR would wait forever for a review that could never come. A round that pushes nothing or comes back
 `clean` ends the chain early. The chain is persisted per PR head SHA, capped after the final
 round, and a later user push starts a new chain; duplicate webhook and reconciliation deliveries
-are deduplicated. If the last round still is not clean, auto-merge stays deferred and a human
+are deduplicated. When the PR already had an initial audit at an earlier head, the new chain's
+initial audit is scoped: the auditor gets the earlier report and the PR files whose content
+changed since (merges and rebases onto a newer base do not count). It reviews those files and
+the code they affect at full depth, and re-checks the earlier findings against the current source.
+It runs a full audit instead when the earlier head is no longer available, when nothing in the
+PR changed, or when more than half of the PR's files changed. The `review_scope_selected` run event
+records which scope ran and the files in scope. A run that reuses its saved audit, after the claim
+window or a restart, records none. If the last round still is not clean, auto-merge stays deferred and a human
 should review and merge.
 
 The auditor falsifies premises and examines test completeness, frame/resource budgets,
 security/privacy boundaries, lifecycle ownership and accessibility. Passing tests do not substitute
 for tracing those paths. Relative Markdown links, reference definitions and backtick document paths
-are recursively bundled, including the general methodology, patterns catalogue and constitution.
-Cycles are deduplicated, paths escaping the target repository are rejected, and missing/over-budget
+are bundled, including the general methodology, patterns catalogue and constitution. Documents the
+review skill links to directly are inlined; documents reached only through those (such as design
+component and token pages) are listed with the line that referenced them, for the auditor to open
+when the change touches their area. The whole prompt is re-read on every agent turn, so inlining
+everything multiplies its cost. Cycles are deduplicated, paths escaping the target repository are rejected, and missing/over-budget
 guidance is explicitly listed. The auditor uses Codex `--sandbox read-only`, never approvals, and
 `--ignore-user-config` to exclude user-configured MCP servers and hooks. Its final response is a
 schema-constrained JSON file; the daemon checks that source HEAD and worktree status are unchanged.
@@ -420,7 +469,10 @@ checked, validation commands, and fixes. The normalized result is persisted in t
 event timeline; the final status update uses its human-readable summary to explain what actually
 changed, alongside the resulting commit, PR files, and validation result.
 
-The audit also describes the diff (`summary` and a `files` table). The findings comment is a
+The audit also describes the diff (`summary` and a `files` table). Each file also carries a
+required `review` line saying what was checked in it and why it holds, or which finding covers it,
+so no changed file is skipped silently; it is kept in the stored report, not shown in comments.
+The findings comment is a
 review overview: a verdict from the worst severity, severity counts with coloured badges, the
 findings most severe first, a collapsed "What changed in this PR" section and collapsed claim
 instructions. A clean review shows the same "What changed" section in its final status.

@@ -2,5 +2,10 @@
   {"pr":3685,"location":"fit-bounds","impact":"label|edge|clip"},
   {"pr":3687,"location":"community|hull","impact":"canvas|frame|cop(y|ies)|pan|DPI"},
   {"pr":3690,"location":"svelte|css","impact":"contrast"},
-  {"pr":3691,"location":"HelpAssistantMessage","impact":"remote|track|privacy|image|network"}
+  {"pr":3691,"location":"HelpAssistantMessage","impact":"remote|track|privacy|image|network"},
+  {"pr":5225,"head":"680a24a0b12010819e57afa2b350570e25ad8285","location":"generator-page-drafts","impact":"SSR|server|initial HTML|empty state"},
+  {"pr":5122,"head":"96f820a0542c22273d36ade7327a1587f5dc6f5d","location":"sync-store","impact":"vault|stale|switch|cop(y|ies)"},
+  {"pr":5079,"head":"a5647f12b6883b118990daf603fe0d89ed2b505c","location":"adventure-actions","impact":"OOC|length|reopen|inaccessible|schema"},
+  {"pr":4968,"head":"72b6976ef917d47bb2af2f20fb9eee3420ed8947","location":"creature-proposals","impact":"stall|exhaust|unbounded|quadratic|freeze"},
+  {"pr":5057,"head":"0df0e35c3f9b4fbd1b1ee60652eafa96a2756829","location":"adventure-runtime","impact":"GM-only|hidden|leak|expos"}
 ]

@@ -599,7 +599,8 @@ class StateRepository:
         if pull_request is not None:
             query += " AND json_extract(metadata, '$.pull_request') = ?"
             parameters.append(pull_request)
-        query += " ORDER BY started_at DESC"
+        # Runs started in the same second keep newest first by insertion order.
+        query += " ORDER BY started_at DESC, rowid DESC"
         if limit is not None:
             query += " LIMIT ?"
             parameters.append(max(1, limit))

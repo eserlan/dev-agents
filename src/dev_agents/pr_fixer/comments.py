@@ -374,6 +374,7 @@ def _review_findings_body(
     effort: str | None = None,
     fix_paused_label: str | None = None,
     repo_slug: str | None = None,
+    fix_stopped: str | None = None,
 ) -> str:
     scope = "independent audit" if review_round == 0 else "targeted post-fix verification"
     count = len([item for item in report.get("findings") or [] if isinstance(item, dict)])
@@ -406,15 +407,24 @@ def _review_findings_body(
 </details>
 
 {_what_changed_section(report.get("summary"), report.get("files"))}
-{unverified_section}{_fix_ownership_section(run_id, claim_window_seconds, fix_paused_label)}
+{unverified_section}{_fix_ownership_section(run_id, claim_window_seconds, fix_paused_label, fix_stopped)}
 {head_line}- Review round: `{review_round + 1}/{MAX_INTERNAL_REVIEW_ROUNDS}`
 {_model_line(model, effort)}- Run: `{run_id}`
 {_report_line(report_url)}
 """
 
 
-def _fix_ownership_section(run_id: str, claim_window_seconds: int, fix_paused_label: str | None) -> str:
-    """Who fixes the findings: dev-agents by default, or nobody automatic under the pause label."""
+def _fix_ownership_section(
+    run_id: str, claim_window_seconds: int, fix_paused_label: str | None, fix_stopped: str | None = None,
+) -> str:
+    """Who fixes the findings: dev-agents by default, or nobody automatic under the pause label
+    or after findings kept recurring (``fix_stopped`` says where)."""
+    if fix_stopped:
+        return (
+            f"Dev-agents will not fix these automatically: findings keep coming back in {fix_stopped} "
+            "after each narrow repair. Decide whether the approach there needs to change; your next "
+            "push gets a fresh review.\n"
+        )
     if fix_paused_label:
         return f"Fixing is paused by the `{fix_paused_label}` label, so dev-agents will not change this PR.\n"
     return f"""Dev-agents fixes these findings by default.
@@ -422,11 +432,12 @@ def _fix_ownership_section(run_id: str, claim_window_seconds: int, fix_paused_la
 <details>
 <summary>Claim this run for an external agent</summary>
 
-An active external development process can claim this run before the fixer starts (it waits at
-least {claim_window_seconds} seconds) by posting exactly:
+An active external development process can claim this run by posting exactly:
 
 `/dev-agents claim {run_id}`
 
+The fixer waits at least {claim_window_seconds} seconds before it starts; a claim posted after
+that stops it within about half a minute.
 Claims from repository owners, members or collaborators pause the fixer for up to 30 minutes.
 A push starts a fresh review; without a push, dev-agents resumes fixing. Attribution alone
 does not claim the work.

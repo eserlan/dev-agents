@@ -67,7 +67,8 @@ def test_run_agent_unpacks_claude_json_into_the_log_and_last_message(
 ) -> None:
     import json
 
-    payload = {"type": "result", "result": "SUMMARY: done", "structured_output": {"ok": True}}
+    payload = {"type": "result", "result": "SUMMARY: done", "structured_output": {"ok": True},
+               "num_turns": 7, "usage": {"output_tokens": 900}, "permission_denials": []}
     (tmp_path / "out.json").write_text(json.dumps(payload), encoding="utf-8")
     schema = tmp_path / "schema.json"
     schema.write_text('{"type": "object"}', encoding="utf-8")
@@ -93,6 +94,7 @@ def test_run_agent_unpacks_claude_json_into_the_log_and_last_message(
     assert result.returncode == 0
     assert "SUMMARY: done\n" in log.read_text() and "warning" in log.read_text()
     assert '"structured_output"' not in log.read_text()
+    assert '=== claude run stats {"num_turns": 7, "permission_denials": [], "usage": {"output_tokens": 900}} ===' in log.read_text()
     assert json.loads(last.read_text()) == {"ok": True}
     assert seen[0][-2:] == ["--json-schema", '{"type": "object"}']
 

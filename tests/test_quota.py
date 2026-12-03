@@ -62,3 +62,18 @@ def test_run_agent_ignores_limits_reported_by_earlier_runs(monkeypatch, tmp_path
 
     assert not result.quota_exhausted
     assert quota_blocked_until("codex") is None
+
+
+def test_claude_weekly_and_five_hour_limits_are_recognised() -> None:
+    assert usage_limit_reset("You've hit your weekly limit · resets 12am (Europe/Oslo)", NOW) == (
+        NOW.replace(hour=0, minute=0) + timedelta(days=1)
+    )
+    assert usage_limit_reset("You've hit your 5-hour limit · resets 6:30pm (Europe/Oslo)", NOW) == (
+        NOW.replace(hour=18, minute=30) + timedelta(days=1)
+    )
+    assert usage_limit_reset("You've hit your weekly limit · resets Nov 3, 12am (Europe/Oslo)", NOW) == (
+        NOW.replace(month=11, day=3, hour=0, minute=0)
+    )
+    assert usage_limit_reset("You've hit your weekly limit · resets Jan 2, 9am (Europe/Oslo)", NOW) == (
+        NOW.replace(year=2027, month=1, day=2, hour=9, minute=0)
+    )

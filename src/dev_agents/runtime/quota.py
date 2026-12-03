@@ -14,9 +14,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 # Codex: "You've hit your usage limit ... try again at 11:20 PM".
-# Claude: "You've hit your limit · resets 11pm (Europe/Oslo)".
-USAGE_LIMIT_PATTERN = re.compile(r"hit your (?:usage )?limit|usage limit reached", re.IGNORECASE)
-_RESET_AT = re.compile(r"(?:try again at|resets) (\d{1,2})(?::(\d{2}))?\s*([AP]M)?", re.IGNORECASE)
+# Claude: "You've hit your limit · resets 11pm (Europe/Oslo)", also "your weekly limit" and
+# "your 5-hour limit", and a reset on a later day as "resets Nov 24, 12am".
+USAGE_LIMIT_PATTERN = re.compile(
+    r"hit your (?:usage |weekly |5-hour |[\w-]+ )?limit|usage limit reached", re.IGNORECASE
+)
+_RESET_AT = re.compile(
+    r"(?:try again at|resets)(?: ([A-Z][a-z]{2}) (\d{1,2}),)? (\d{1,2})(?::(\d{2}))?\s*([AP]M)?",
+    re.IGNORECASE,
+)
+_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
 # Used when the message names no reset time we can parse.
 DEFAULT_BLOCK = timedelta(hours=1)
 
@@ -35,11 +42,22 @@ def usage_limit_reset(text: str, now: datetime) -> datetime | None:
     match = _RESET_AT.search(text)
     if match is None:
         return now + DEFAULT_BLOCK
-    hour, minute, meridiem = int(match.group(1)), int(match.group(2) or 0), match.group(3)
+    month, day = match.group(1), match.group(2)
+    hour, minute, meridiem = int(match.group(3)), int(match.group(4) or 0), match.group(5)
     if meridiem:
         hour = hour % 12 + (12 if meridiem.upper() == "PM" else 0)
     if hour > 23 or minute > 59:
         return now + DEFAULT_BLOCK
+    if month:
+        if month.lower() not in _MONTHS:
+            return now + DEFAULT_BLOCK
+        try:
+            reset = now.replace(month=_MONTHS.index(month.lower()) + 1, day=int(day), hour=hour,
+                                minute=minute, second=0, microsecond=0)
+        except ValueError:
+            return now + DEFAULT_BLOCK
+        # A date earlier in the year than today belongs to next year.
+        return reset if reset > now else reset.replace(year=reset.year + 1)
     reset = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
     return reset if reset > now else reset + timedelta(days=1)
 
