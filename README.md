@@ -35,6 +35,11 @@ setup. Secrets and tunnel credentials remain outside the repository.
 Scheduled single-purpose improvement PRs (performance, accessibility, dependency injection),
 with personas defined in the target repository. See [docs/sweeps.md](docs/sweeps.md).
 
+## GitHub Actions runner
+
+This PC also hosts a self-hosted runner for Codex-Cryptica's scheduled coverage workflow. See
+[docs/github-runner.md](docs/github-runner.md).
+
 ## Visualize workflow runs
 
 Generate a local HTML view of the LangGraph flows and recent job timelines:
