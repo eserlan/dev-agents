@@ -396,6 +396,11 @@ def build_release_comms_workflow() -> Any:
             run_id=state["promote_run_id"],
             timeout_seconds=local_timeout(state),
             recent_posts=recent_posts(state),
+            instagram_hashtags=(
+                state["config"].instagram_hashtags
+                if "instagram" in state["config"].destinations
+                else None
+            ),
         )
         return {"short_drafts": drafts}
 

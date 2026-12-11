@@ -203,7 +203,11 @@ def test_upload_release_image_reads_only_legacy_cloudflare_token(
 
 
 def test_publish_release_drafts_dry_run_emits_receipts_without_network(tmp_path: Path) -> None:
-    project = ProjectConfig(repo=tmp_path, github="owner/repo")
+    project = ProjectConfig(
+        repo=tmp_path,
+        github="owner/repo",
+        release_comms={"instagram_hashtags": {"defaults": ["One", "Two", "Three"]}},
+    )
     seen = []
     publications, errors = publish_release_drafts(
         project=project,

@@ -27,9 +27,13 @@ from typing import Any, Protocol
 
 import yaml
 
-from dev_agents.config import ProjectConfig
+from dev_agents.config import InstagramHashtagsConfig, ProjectConfig
 from dev_agents.runtime.github import gh, gh_json
 from dev_agents.runtime.worktree import repo_git_lock
+from dev_agents.workflows.instagram_caption import (
+    instagram_caption_problem,
+    prepare_instagram_caption,
+)
 from dev_agents.workflows.release_content import derive_discord_message
 
 ASSET_HOST = "assets.codexcryptica.com"
@@ -480,6 +484,8 @@ def publish_discord(
 
 
 def publish_instagram(*, caption: str, page_url: str, image_url: str, env: Mapping[str, str], dry_run: bool) -> PublicationReceipt:
+    if problem := instagram_caption_problem(caption):
+        raise PublicationError(problem)
     delivery_url = social_delivery_image_url(image_url)
     if dry_run:
         return PublicationReceipt("instagram", "instagram", page_url, f"dry-run://instagram/{page_url}")
@@ -1220,12 +1226,17 @@ def publish_release_drafts(
                     errors.append(f"bluesky {page_url}: {error}")
             if "instagram" in recommended_channels and publication_key("instagram", "instagram", page_url, active_message_id) not in already_published:
                 try:
-                    caption_source = str((instagram_draft or draft or {}).get("text", ""))
-                    caption = (
-                        caption_source
-                        if instagram_draft is not None
-                        and instagram_draft.get("galleryAsset") == "true"
-                        else prepare_bluesky_text(caption_source, page_url)
+                    source = instagram_draft or draft or {}
+                    caption = prepare_instagram_caption(
+                        str(source.get("instagramCaption") or source.get("text", "")),
+                        config=(
+                            project.release_comms.instagram_hashtags
+                            if project.release_comms is not None
+                            else InstagramHashtagsConfig()
+                        ),
+                        # Gallery captions carry their own link; the asset URL is not a page.
+                        page_url="" if source.get("galleryAsset") == "true" else page_url,
+                        metadata=(page_url, str(source.get("title", "")), image_alt),
                     )
                     receipt = publish_instagram(caption=caption, page_url=page_url, image_url=image_url, env=env, dry_run=dry_run)
                     record_receipt(receipt)

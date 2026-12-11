@@ -115,6 +115,38 @@ The target repository only supplies repository-specific inputs: the GitHub
 slug, `.social/discord-destinations.yaml`, and release copy/image metadata.
 It no longer needs a listener, publisher script, or daemon systemd unit.
 
+## Instagram captions and hashtags
+
+Every Instagram post (release announcement, content image, mirrored reminder and gallery backfill)
+gets its caption from the same policy: the copy, then the page link (gallery captions carry their
+own), then 3-5 unique hashtags. Instagram allows 2,200 characters and five hashtags; long copy is
+shortened and the link and hashtags are kept.
+
+For release announcements the short-form writer also writes an `instagramCaption`, using the
+configured tags as inspiration; it may choose others that fit the post better. Other Instagram posts
+are built from templates.
+
+If the copy already has three or more hashtags, those are used (at most five). Otherwise they are
+topped up in this order until there are five:
+
+1. Tags already in the copy. Tags inside a sentence keep their word and move to the closing block;
+   engagement bait such as `#like4like` is dropped.
+2. `contextual` tags whose keywords appear as whole words (a trailing "s" also matches) in the
+   copy, title, page path or image description, in configuration order.
+3. `defaults`.
+
+```yaml
+release_comms:
+  instagram_hashtags:
+    defaults: [TTRPG, Worldbuilding, GameMaster]
+    contextual:
+      MagicSystem: [magic, spell]
+      Heist: [heist]
+```
+
+List at least three defaults. A caption that cannot reach three tags is not published: the run
+(including a dry run) reports an Instagram error naming this setting. Other channels are unaffected.
+
 ## Threads publishing
 
 Threads is an opt-in release-comms destination. The workflow adapts the short
