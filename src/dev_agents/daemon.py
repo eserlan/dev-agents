@@ -56,6 +56,7 @@ from dev_agents.workflows.content_queue import (
     read_queue_file,
 )
 from dev_agents.workflows.degodify import DegodifyFile, run_degodify
+from dev_agents.workflows.gallery_caption import write_gallery_caption
 from dev_agents.workflows.release_comms import run_release_comms
 from dev_agents.workflows.release_content import (
     EvaluatorResult,
@@ -876,9 +877,11 @@ def serve(project_name: str, project: ProjectConfig, config: PrFixerConfig) -> N
                     selected = pool[slot % len(pool)] if pool else None
                     candidate = (
                         {
-                            "text": (
-                                f"From the Codex Cryptica art gallery: {selected.purpose}. "
-                                "Explore more at https://codexcryptica.com"
+                            "text": write_gallery_caption(
+                                selected.url,
+                                selected.purpose,
+                                log_path=state_path.parent / f"{run_id}-caption.log",
+                                model=comms_config.codex_model,
                             ),
                             "pageUrl": "https://assets.codexcryptica.com/gallery?asset="
                             + urllib.parse.quote(selected.key, safe=""),

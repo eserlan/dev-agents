@@ -18,6 +18,7 @@ from langgraph.graph import END, START, StateGraph
 
 from dev_agents.config import ProjectConfig, ReleaseCommsConfig
 from dev_agents.runtime import DuplicateRunError, StateRepository, state_database_path
+from dev_agents.workflows.gallery_caption import article_summary, write_article_caption
 from dev_agents.workflows.release_content import (
     EvaluatorResult,
     ImageStatus,
@@ -307,9 +308,32 @@ def build_release_comms_workflow() -> Any:
     def recent_posts(state: ReleaseCommsState) -> str:
         return format_recent_posts(state.get("recent_announcements", []))
 
+    def caption_article_posts(state: ReleaseCommsState, posts: list[dict[str, str]]) -> list[dict[str, str]]:
+        """Replace the template text of article posts with a model-written caption."""
+        config = state["config"]
+        if not config.local_generation or "instagram" not in config.destinations:
+            return posts
+        captioned = []
+        for index, post in enumerate(posts):
+            try:
+                text = write_article_caption(
+                    post["image"],
+                    post["title"],
+                    article_summary(state["repo"], state["new_sha"], post["pageUrl"]),
+                    post["pageUrl"],
+                    log_path=local_log_dir(state) / f"article-caption-{state['promote_run_id']}-{index}.log",
+                    model=config.codex_model,
+                )
+                post = {**post, "text": text}
+            except Exception as error:  # noqa: BLE001 - the template text still announces it
+                _emit(state, "article_caption_failed", {"page_url": post["pageUrl"], "error": str(error)})
+            captioned.append(post)
+        return captioned
+
     def evaluate_changes(state: ReleaseCommsState) -> dict[str, Any]:
-        content_image_drafts = collect_content_image_posts(
-            state["repo"], state["new_sha"], state.get("previous_sha")
+        content_image_drafts = caption_article_posts(
+            state,
+            collect_content_image_posts(state["repo"], state["new_sha"], state.get("previous_sha")),
         )
         evaluator_result = state.get("evaluator_result")
         if evaluator_result is None:

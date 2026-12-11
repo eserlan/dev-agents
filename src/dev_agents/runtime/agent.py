@@ -8,7 +8,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from math import ceil
@@ -302,6 +302,7 @@ def run_agent(
     read_only: bool = False,
     output_schema_path: Path | None = None,
     resume_session: str | None = None,
+    images: Sequence[Path] = (),
 ) -> AgentResult:
     """Run a provider, forwarding output to a durable log and emitting heartbeats.
 
@@ -352,6 +353,11 @@ def run_agent(
                 last_message_path.parent.mkdir(parents=True, exist_ok=True)
                 if provider == "codex":
                     command.extend(["--output-last-message", str(last_message_path)])
+            if images:
+                if provider != "codex":
+                    raise ValueError("images require the Codex provider")
+                # `--image=` keeps the variadic flag from swallowing the following arguments.
+                command.extend(f"--image={image}" for image in images)
             if output_schema_path is not None:
                 if provider == "codex":
                     command.extend(["--output-schema", str(output_schema_path)])
