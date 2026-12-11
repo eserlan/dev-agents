@@ -105,6 +105,7 @@ def run_committing_agent(
     reasoning_effort: str | None = None,
     fallback_model: str | None = None,
     fallback_reasoning_effort: str | None = None,
+    provider_options: dict[str, tuple[str | None, str | None]] | None = None,
     finished: Callable[[], bool] | None = None,
     after_reset: Callable[[], object] | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
@@ -136,17 +137,22 @@ def run_committing_agent(
             if remaining <= 0:
                 return AgentResult(1, True)
             attempts += 1
+            if provider_options and name in provider_options:
+                provider_model, provider_effort = provider_options[name]
+            elif name == "codex":
+                provider_model, provider_effort = model, reasoning_effort
+            elif name == "claude":
+                provider_model, provider_effort = fallback_model, fallback_reasoning_effort
+            else:
+                provider_model, provider_effort = None, None
             result = run_agent(
                 name,
                 prompt + ("" if turn == 0 else CONTINUATION_PROMPT.format(task=task)),
                 cwd=worktree,
                 log_path=log_path,
                 timeout_seconds=remaining,
-                # `model` and `reasoning_effort` are Codex settings; the fallback ones are Claude's.
-                model=model if name == "codex" else fallback_model if name == "claude" else None,
-                reasoning_effort=(
-                    reasoning_effort if name == "codex" else fallback_reasoning_effort if name == "claude" else None
-                ),
+                model=provider_model,
+                reasoning_effort=provider_effort,
             )
             complete = result.returncode == 0 and not result.timed_out and done()
             if on_event:
@@ -239,6 +245,7 @@ class CommitLoopState(TypedDict, total=False):
     reasoning_effort: str | None
     fallback_model: str | None
     fallback_reasoning_effort: str | None
+    provider_options: dict[str, tuple[str | None, str | None]] | None
     after_reset: Callable[[], object] | None
     on_event: Callable[[str, dict[str, Any]], None] | None
     # With a no-op marker, an unchanged tree plus the marker is a finished turn too.
@@ -280,7 +287,8 @@ def build_commit_loop(
         problem, noop_path = state.get("problem"), state.get("noop_path")
         options: dict[str, Any] = {
             key: state.get(key) for key in (
-                "model", "reasoning_effort", "fallback_model", "fallback_reasoning_effort", "after_reset", "on_event")
+                "model", "reasoning_effort", "fallback_model", "fallback_reasoning_effort",
+                "provider_options", "after_reset", "on_event")
         }
         options.update(task=state["task"], log_path=state["log_path"], timeout_seconds=state["timeout_seconds"])
         if problem is None:

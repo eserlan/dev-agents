@@ -29,7 +29,7 @@ from dev_agents.runtime import (
     run_with_fallback,
 )
 from dev_agents.runtime.agent import CODEX_MODEL, AgentResult
-from dev_agents.runtime.quota import quota_blocked_until
+from dev_agents.runtime.quota import format_quota_exhaustion, quota_blocked_until
 
 SHARED_PR_FIX_SKILL = Path(__file__).resolve().parents[2] / "skills/pr-fix/SKILL.md"
 
@@ -228,8 +228,12 @@ _KIND_FRAMING = {
 target repository and use surrounding content for context. Make the requested editorial changes
         while preserving factual claims, game rules, character voice, terminology, Markdown structure,
         links, and formatting. Limit edits to the requested copy; do not make unrelated code or content
-        changes. If the requested correction is ambiguous or cannot be verified from the repository,
-        leave the copy unchanged and explain what needs clarification.""",
+        changes. When the correction connects Answers, sibling Answer files may be touched only with
+        link-list entries (for example one slug in a relatedAnswers list or a discovery intent);
+        never edit a sibling Answer's prose. If a sibling seems to need a prose change, leave it
+        unchanged and report it as a follow-up instead. If the requested correction is ambiguous or
+        cannot be verified from the repository, leave the copy unchanged and explain what needs
+        clarification.""",
     },
     "agent": {
         "verb": "Address",
@@ -906,10 +910,7 @@ class IssueFixerService:
                         )
 
                     prompt = prompt_for()
-                    providers = [self.config.provider]
-                    fallback = self._fallback_provider()
-                    if fallback and fallback not in providers:
-                        providers.append(fallback)
+                    providers = self._providers()
                     results: dict[str, AgentResult] = {}
 
                     def run_provider(provider: str) -> AgentResult:
@@ -923,13 +924,7 @@ class IssueFixerService:
                                 f"issue-fixer issue={number} run_id={run_id} "
                                 f"fallback-reset provider={provider}"
                             )
-                        if provider == fallback and provider != self.config.provider:
-                            model, effort = self._fallback_options()
-                        else:
-                            model = self.config.model or (
-                                self.pr_config.model if provider == "codex" else None
-                            )
-                            effort = self.config.reasoning_effort or self.pr_config.reasoning_effort
+                        model, effort = self._provider_options(provider)
 
                         def attempt(agent_prompt: str, **options: Any) -> AgentResult:
                             return run_agent(
@@ -1293,13 +1288,7 @@ class IssueFixerService:
                 "a correction across sections, and preserve the article's strengths:\n"
                 + findings_text
             )
-            revision_model = (
-                self.config.fallback_model
-                if provider == self.config.fallback_provider
-                and provider != self.config.provider
-                else self.config.model
-                or (self.pr_config.model if provider == "codex" else None)
-            )
+            revision_model, revision_effort = self._provider_options(provider)
             result = run_agent(
                 provider,
                 revision_prompt,
@@ -1307,7 +1296,7 @@ class IssueFixerService:
                 log_path=log_path,
                 timeout_seconds=self.config.timeout_minutes * 60,
                 heartbeat_seconds=self.pr_config.heartbeat_seconds,
-                reasoning_effort=self.config.reasoning_effort or self.pr_config.reasoning_effort,
+                reasoning_effort=revision_effort,
                 model=revision_model,
                 json_events=provider == "muse",
             )
@@ -1320,28 +1309,55 @@ class IssueFixerService:
                 return "\n\n".join(notes), False
             revisions += 1
 
+    def _resolved_fallbacks(self) -> list[Any]:
+        """The queue's own fallback chain, else the PR fixer's (which only applies to Codex queues)."""
+        own = self.config.resolved_fallbacks()
+        if own:
+            return own
+        return self.pr_config.resolved_fallbacks() if self.config.provider == "codex" else []
+
+    def _providers(self) -> list[str]:
+        providers: list[str] = [self.config.provider]
+        for entry in self._resolved_fallbacks():
+            if entry.provider not in providers:
+                providers.append(entry.provider)
+        return providers
+
+    def _provider_options(self, provider: str) -> tuple[str | None, str | None]:
+        if provider == self.config.provider:
+            model = self.config.model or (self.pr_config.model if provider == "codex" else None)
+            effort = self.config.reasoning_effort or self.pr_config.reasoning_effort
+            return model, effort
+        for entry in self._resolved_fallbacks():
+            if entry.provider == provider:
+                return entry.model, entry.reasoning_effort
+        return None, None
+
     def _fallback_provider(self) -> str | None:
-        """The queue's own fallback, else the PR fixer's (which only applies to Codex queues)."""
-        if self.config.fallback_provider:
-            return self.config.fallback_provider
-        return self.pr_config.fallback_provider if self.config.provider == "codex" else None
+        """The first configured fallback provider, or None."""
+        fallbacks = self._resolved_fallbacks()
+        return fallbacks[0].provider if fallbacks else None
 
     def _fallback_options(self) -> tuple[str | None, str | None]:
-        if self.config.fallback_provider:
-            return self.config.fallback_model, self.config.fallback_reasoning_effort
-        return self.pr_config.fallback_model, self.pr_config.fallback_reasoning_effort
+        fallbacks = self._resolved_fallbacks()
+        if not fallbacks:
+            return None, None
+        return fallbacks[0].model, fallbacks[0].reasoning_effort
 
     def _quota_blocked(self, number: int) -> bool:
         """True while every configured provider is over its usage limit.
 
         Claiming then would only fail, count an attempt and post a failure comment.
         """
-        providers = [self.config.provider, self._fallback_provider()]
+        providers = self._providers()
         blocked = [quota_blocked_until(p) for p in providers if p]
         if not blocked or any(until is None for until in blocked):
             return False
         until = min(until for until in blocked if until is not None)
-        _log(f"issue-fixer quota-wait issue={number} until={until.isoformat()}")
+        _log(
+            f"issue-fixer quota-wait issue={number} until={until.isoformat()} "
+            f"reason={format_quota_exhaustion(providers)}"
+        )
         return True
 
     def _auto_pause_if_exhausted(
@@ -1354,7 +1370,7 @@ class IssueFixerService:
         """
         if attempt < self.pr_config.max_consecutive_failures:
             return False
-        providers = [p for p in (self.config.provider, self._fallback_provider()) if p]
+        providers = self._providers()
         if all(quota_blocked_until(p) for p in providers):
             # Every provider is over its usage limit; the issue did nothing wrong.
             return False

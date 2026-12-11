@@ -10,6 +10,44 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
+class FallbackProviderConfig(BaseModel):
+    """One fallback provider entry in an ordered fallback chain."""
+
+    model_config = ConfigDict(frozen=True)
+
+    provider: Literal["codex", "muse", "claude", "agy"]
+    model: str | None = None
+    reasoning_effort: str | None = None
+    review_reasoning_effort: str | None = None
+
+
+def _combine_fallbacks(
+    legacy_provider: Literal["codex", "muse", "claude", "agy"] | None,
+    legacy_model: str | None,
+    legacy_effort: str | None,
+    fallbacks: list[FallbackProviderConfig],
+    legacy_review_effort: str | None = None,
+) -> list[FallbackProviderConfig]:
+    """Return the ordered fallback chain, prepending the legacy single-fallback fields when set."""
+    chain: list[FallbackProviderConfig] = []
+    seen: set[str] = set()
+    if legacy_provider is not None:
+        chain.append(
+            FallbackProviderConfig(
+                provider=legacy_provider,
+                model=legacy_model,
+                reasoning_effort=legacy_effort,
+                review_reasoning_effort=legacy_review_effort,
+            )
+        )
+        seen.add(legacy_provider)
+    for entry in fallbacks:
+        if entry.provider not in seen:
+            chain.append(entry)
+            seen.add(entry.provider)
+    return chain
+
+
 class IssueFixerConfig(BaseModel):
     """Opt-in configuration for one label-driven issue queue.
 
@@ -47,14 +85,20 @@ class IssueFixerConfig(BaseModel):
     pre_pr_review: bool = True
     pre_pr_score_threshold: float = Field(default=8.5, ge=0, le=10)
     pre_pr_max_revisions: int = Field(default=3, ge=0, le=10)
-    # None inherits the PR fixer's fallback.
-    fallback_provider: Literal["codex", "muse", "claude"] | None = None
+    # None inherits the PR fixer's fallback chain.
+    fallback_provider: Literal["codex", "muse", "claude", "agy"] | None = None
     fallback_model: str | None = None
     fallback_reasoning_effort: str | None = None
+    fallbacks: list[FallbackProviderConfig] = []
     base_branch: str = "main"
     branch_prefix: str = "dev-agents/issue-"
     timeout_minutes: int = 30
     max_open_issues: int = 5
+
+    def resolved_fallbacks(self) -> list[FallbackProviderConfig]:
+        return _combine_fallbacks(
+            self.fallback_provider, self.fallback_model, self.fallback_reasoning_effort, self.fallbacks
+        )
 
 
 class CopyReviewConfig(BaseModel):
@@ -65,9 +109,18 @@ class CopyReviewConfig(BaseModel):
     base_branch: str = "staging"
     model: str = "gpt-6.1-sol"
     reasoning_effort: str = "low"
+    fallback_provider: Literal["claude", "agy"] | None = None
+    fallback_model: str | None = None
+    fallback_reasoning_effort: str | None = None
+    fallbacks: list[FallbackProviderConfig] = []
     timeout_minutes: int = 10
     page_globs: list[str] = ["*.md", "*.mdx", "*.mdoc"]
     instructions_path: Path | None = None
+
+    def resolved_fallbacks(self) -> list[FallbackProviderConfig]:
+        return _combine_fallbacks(
+            self.fallback_provider, self.fallback_model, self.fallback_reasoning_effort, self.fallbacks
+        )
 
 
 class SweepConfig(BaseModel):
@@ -85,13 +138,19 @@ class SweepConfig(BaseModel):
     model: str | None = None
     reasoning_effort: str = "high"
     # Retries from a clean checkout when the configured providers leave no usable result.
-    fallback_provider: Literal["claude"] | None = None
+    fallback_provider: Literal["claude", "agy"] | None = None
     fallback_model: str | None = None
     fallback_reasoning_effort: str | None = None
+    fallbacks: list[FallbackProviderConfig] = []
     timeout_minutes: int = 30
     # How many of the persona's recent PRs the agent sees, so it does not redo earlier work.
     recent_pull_requests: int = Field(default=40, ge=0, le=200)
     log_dir: Path | None = None
+
+    def resolved_fallbacks(self) -> list[FallbackProviderConfig]:
+        return _combine_fallbacks(
+            self.fallback_provider, self.fallback_model, self.fallback_reasoning_effort, self.fallbacks
+        )
 
 
 class ProjectConfig(BaseModel):
@@ -270,9 +329,10 @@ class PrFixerConfig(BaseModel):
     reasoning_effort: str = "high"
     # Reruns a review or fix that Codex failed without touching the worktree (a usage limit,
     # a crash), and takes the work while Codex is over its usage limit.
-    fallback_provider: Literal["claude"] | None = None
+    fallback_provider: Literal["claude", "agy"] | None = None
     fallback_model: str | None = None
     fallback_reasoning_effort: str | None = None
+    fallbacks: list[FallbackProviderConfig] = []
     # The read-only auditor gates auto-merge, so it can run harder than the repair
     # that follows it. None inherits ``reasoning_effort``.
     review_reasoning_effort: str | None = None
@@ -286,6 +346,7 @@ class PrFixerConfig(BaseModel):
     review_skill: str | None = None
     auto_merge: bool = False
     auto_merge_issue_fixes_only: bool = False
+    auto_merge_on_fallback_review: bool = False
     log_retention_days: int = 30
     worktree_retention_days: int = 2
     # Shared cap on simultaneous worktrees (PR review/fix + issue fix combined) for
@@ -333,13 +394,31 @@ class PrFixerConfig(BaseModel):
     # None inherits ``reasoning_effort``.
     degodify_reasoning_effort: str | None = None
     # Retries a decomposition from a clean checkout when Codex leaves no clean committed change.
-    degodify_fallback_provider: Literal["claude"] | None = None
+    degodify_fallback_provider: Literal["claude", "agy"] | None = None
     degodify_fallback_model: str | None = None
     degodify_fallback_reasoning_effort: str | None = None
+    degodify_fallbacks: list[FallbackProviderConfig] = []
     # After this many consecutive failed attempts at the same run_id (e.g. a
     # provider quota outage), auto-apply the "paused" label instead of letting
     # reconcile retry-and-comment on it forever.
     max_consecutive_failures: int = 3
+
+    def resolved_fallbacks(self) -> list[FallbackProviderConfig]:
+        return _combine_fallbacks(
+            self.fallback_provider,
+            self.fallback_model,
+            self.fallback_reasoning_effort,
+            self.fallbacks,
+            legacy_review_effort=self.review_fallback_reasoning_effort,
+        )
+
+    def resolved_degodify_fallbacks(self) -> list[FallbackProviderConfig]:
+        return _combine_fallbacks(
+            self.degodify_fallback_provider,
+            self.degodify_fallback_model,
+            self.degodify_fallback_reasoning_effort,
+            self.degodify_fallbacks,
+        )
 
 
 class ProjectsConfig(BaseModel):

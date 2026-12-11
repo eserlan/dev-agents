@@ -30,7 +30,7 @@ from dev_agents.runtime import (
     run_agent,
 )
 from dev_agents.runtime.agent import CODEX_MODEL, AgentResult
-from dev_agents.runtime.quota import quota_blocked_until
+from dev_agents.runtime.quota import format_quota_exhaustion, quota_blocked_until
 
 from ._shared import MAX_INTERNAL_REVIEW_ROUNDS, PR_FIX_PROVIDER, _log
 from .audit import (
@@ -509,10 +509,11 @@ class PrFixerService:
         """
         if report and report.get("agent_model"):
             return {"model": report["agent_model"], "effort": report.get("agent_effort")}
-        fallback = self.config.fallback_provider
-        if fallback and quota_blocked_until(PR_FIX_PROVIDER) is not None:
-            model, effort = self._provider_options(fallback)
-            return {"model": model or fallback, "effort": effort}
+        for provider in self._providers():
+            if quota_blocked_until(provider) is None:
+                model, effort = self._provider_options(provider)
+                default_model = CODEX_MODEL if provider == PR_FIX_PROVIDER else provider
+                return {"model": model or default_model, "effort": effort}
         return {"model": self.config.model or CODEX_MODEL, "effort": self.config.reasoning_effort}
 
     def _review_pass_name(self) -> str:
@@ -521,13 +522,22 @@ class PrFixerService:
         return Path(skill_path).parent.name
 
     def _providers(self) -> list[str]:
-        fallback = self.config.fallback_provider
-        return [PR_FIX_PROVIDER, *([fallback] if fallback and fallback != PR_FIX_PROVIDER else [])]
+        return [
+            PR_FIX_PROVIDER,
+            *(
+                entry.provider
+                for entry in self.config.resolved_fallbacks()
+                if entry.provider != PR_FIX_PROVIDER
+            ),
+        ]
 
     def _provider_options(self, provider: str) -> tuple[str | None, str | None]:
         """Model and reasoning effort for one of `_providers()`."""
         if provider == PR_FIX_PROVIDER:
             return self.config.model, self.config.reasoning_effort
+        for entry in self.config.resolved_fallbacks():
+            if entry.provider == provider:
+                return entry.model, entry.reasoning_effort
         return self.config.fallback_model, self.config.fallback_reasoning_effort
 
     def _review_provider_options(self, provider: str) -> tuple[str | None, str | None]:
@@ -535,6 +545,9 @@ class PrFixerService:
         model, effort = self._provider_options(provider)
         if provider == PR_FIX_PROVIDER:
             return model, self.config.review_reasoning_effort or effort
+        for entry in self.config.resolved_fallbacks():
+            if entry.provider == provider:
+                return model, entry.review_reasoning_effort or effort
         return model, self.config.review_fallback_reasoning_effort or effort
 
     def _quota_blocked_until(self) -> Any:
@@ -877,7 +890,10 @@ class PrFixerService:
         blocked_until = self._quota_blocked_until()
         if blocked_until is not None:
             # Claiming now would only fail, count an attempt and post a failure comment.
-            _log(f"quota-wait pr={number} until={blocked_until.isoformat()}")
+            _log(
+                f"quota-wait pr={number} until={blocked_until.isoformat()} "
+                f"reason={format_quota_exhaustion(self._providers())}"
+            )
             wait = (blocked_until - datetime.now(UTC)).total_seconds()
             self._schedule_resume(number, wait + 30, "quota-reset")
             return {"meta": meta, "keys": keys, "skip": True}
@@ -1968,6 +1984,17 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                         self._record_repair_claim(number, run_id, claimed[0], fixer_stopped=True,
                                                   opened_at=claim_since[-1])
                         return {"result": AgentResult(1, False)}
+                    if review_only and run_id and result.quota_exhausted:
+                        # A quota-skipped fixer never ran a repair: refund its repair attempt
+                        # and keep repair_pending set so the fallback provider reuses the saved
+                        # audit and runs the fixer instead of re-auditing and looping on the
+                        # claim window.
+                        current = self.state.get_run("pr-review", run_id)
+                        attempts = int(current.metadata.get("review_repair_attempts", 1)) if current else 1
+                        self.state.update_run("pr-review", run_id, metadata={
+                            "review_repair_attempts": max(0, attempts - 1),
+                            "repair_pending": True,
+                        })
                     if review_only:
                         fixer_telemetry = {
                             "stage": "fixer", "run_id": run_id, "pr_number": number,
@@ -2150,7 +2177,11 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
             if not self._has_completed_internal_review(number, head_sha):
                 _log(f"auto-merge-deferred pr={number} reason=internal-review-required")
                 return
-            if self._fallback_cleared_head(number, head_sha) and meta.get("reviewDecision") != "APPROVED":
+            if (
+                not self.config.auto_merge_on_fallback_review
+                and self._fallback_cleared_head(number, head_sha)
+                and meta.get("reviewDecision") != "APPROVED"
+            ):
                 self._announce_fallback_merge_hold(number, head_sha)
                 return
 
@@ -2218,10 +2249,11 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
         key = f"fallback-merge-hold:{head_sha}"
         if not self.state.unprocessed_feedback("pr-fixer", str(number), [key]):
             return
+        fallback_names = ", ".join(f"`{p}`" for p in self._providers()[1:]) or "`fallback`"
         _pkg._publish_pr_run_comment(
             self.project.repo, number, f"pr-review-{number}-{head_sha}", "fallback-merge-hold",
-            f"### 🤖 Auto-merge held\n\nThe clean review of `{head_sha[:12]}` came from the fallback "
-            f"auditor (`{self.config.fallback_provider}`), not `{PR_FIX_PROVIDER}`, so dev-agents will not "
+            f"### 🤖 Auto-merge held\n\nThe clean review of `{head_sha[:12]}` came from a fallback "
+            f"auditor ({fallback_names}), not `{PR_FIX_PROVIDER}`, so dev-agents will not "
             "merge on it alone. Approve the PR to let auto-merge go ahead, merge it yourself, or push a "
             "new commit for a fresh review.\n",
         )

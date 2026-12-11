@@ -30,7 +30,7 @@ from dev_agents.config import (
     load_projects_config,
     select_project,
 )
-from dev_agents.copy_review import is_answer_merge, review_merged_answer
+from dev_agents.copy_review import review_merged_answer
 from dev_agents.issue_fixer import IssueFixerService
 from dev_agents.pr_fixer import (
     _ACTIONS,
@@ -194,12 +194,13 @@ def serve(project_name: str, project: ProjectConfig, config: PrFixerConfig) -> N
 
                 def run_deg() -> None:
                     try:
+                        deg_fallbacks = config.resolved_degodify_fallbacks()
                         result = run_degodify(
                             project.repo,
                             base_branch=config.base_branch,
                             providers=[
                                 *config.providers,
-                                *([config.degodify_fallback_provider] if config.degodify_fallback_provider else []),
+                                *(entry.provider for entry in deg_fallbacks if entry.provider not in config.providers),
                             ],
                             dry_run=False,
                             log_path=(
@@ -214,6 +215,10 @@ def serve(project_name: str, project: ProjectConfig, config: PrFixerConfig) -> N
                             reasoning_effort=config.degodify_reasoning_effort or config.reasoning_effort,
                             fallback_model=config.degodify_fallback_model,
                             fallback_reasoning_effort=config.degodify_fallback_reasoning_effort,
+                            provider_options={
+                                entry.provider: (entry.model, entry.reasoning_effort)
+                                for entry in deg_fallbacks
+                            },
                         )
                         _log(
                             f"handled delivery={delivery} event=degodify path={candidate.relative_path} "
@@ -486,7 +491,8 @@ def serve(project_name: str, project: ProjectConfig, config: PrFixerConfig) -> N
                 and isinstance(pull, dict)
                 and pull.get("merged") is True
                 and project.copy_review is not None
-                and is_answer_merge(pull, project.copy_review)
+                and isinstance(pull.get("base"), dict)
+                and str(pull["base"].get("ref", "")) == project.copy_review.base_branch
             )
             # Adding or removing a label that gates automation changes what the PR may do
             # next; acting on it here saves waiting for the next reconcile pass.

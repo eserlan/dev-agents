@@ -116,15 +116,33 @@ def test_generic_provider_command_uses_prompt_flag() -> None:
     assert provider_command("other-agent", "fix it") == ["other-agent", "-p", "fix it"]
 
 
-def test_agy_provider_command_uses_bounded_print_mode() -> None:
+def test_agy_provider_command_uses_bounded_json_mode() -> None:
     assert provider_command("agy", "fix it", 150) == [
         "agy",
-        "--print",
-        "fix it",
-        "--model=gemini-3.8-flash-low",
-        "--effort=low",
         "--dangerously-skip-permissions",
+        "--model",
+        "gemini-4-hydrogen-medium",
+        "--effort",
+        "medium",
+        "--output-format",
+        "json",
         "--print-timeout=3m0s",
+    ]
+
+
+def test_agy_provider_command_takes_model_effort_and_read_only_mode() -> None:
+    assert provider_command(
+        "agy", "audit", 120, model="gemini-4-carbon-medium", reasoning_effort="high", read_only=True
+    ) == [
+        "agy",
+        "--dangerously-skip-permissions",
+        "--model",
+        "gemini-4-carbon-high",
+        "--effort",
+        "high",
+        "--output-format",
+        "json",
+        "--print-timeout=2m0s",
     ]
 
 

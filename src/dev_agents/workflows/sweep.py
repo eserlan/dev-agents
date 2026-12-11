@@ -407,6 +407,7 @@ def _run_sweep_impl(
     reasoning_effort: str = "high",
     fallback_model: str | None = None,
     fallback_reasoning_effort: str | None = None,
+    provider_options: dict[str, tuple[str | None, str | None]] | None = None,
     recent_limit: int = 40,
     dry_run: bool = True,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
@@ -422,7 +423,8 @@ def _run_sweep_impl(
         "repo": repo, "persona_name": name, "personas_dir": personas_dir, "base_branch": base_branch,
         "providers": providers, "log_path": log_path, "timeout_seconds": timeout_seconds, "model": model,
         "reasoning_effort": reasoning_effort, "fallback_model": fallback_model,
-        "fallback_reasoning_effort": fallback_reasoning_effort, "recent_limit": recent_limit,
+        "fallback_reasoning_effort": fallback_reasoning_effort, "provider_options": provider_options,
+        "recent_limit": recent_limit,
         "dry_run": dry_run, "on_event": on_event, "branch": branch, "worktree": worktree,
     }
     if persona is not None:
@@ -448,6 +450,7 @@ def run_sweep(
     reasoning_effort: str = "high",
     fallback_model: str | None = None,
     fallback_reasoning_effort: str | None = None,
+    provider_options: dict[str, tuple[str | None, str | None]] | None = None,
     recent_limit: int = 40,
     dry_run: bool = True,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
@@ -457,6 +460,6 @@ def run_sweep(
         repo, persona_name=persona_name, personas_dir=personas_dir, base_branch=base_branch,
         providers=providers, log_path=log_path, timeout_seconds=timeout_seconds, model=model,
         reasoning_effort=reasoning_effort, fallback_model=fallback_model,
-        fallback_reasoning_effort=fallback_reasoning_effort, recent_limit=recent_limit,
-        dry_run=dry_run, on_event=on_event,
+        fallback_reasoning_effort=fallback_reasoning_effort, provider_options=provider_options,
+        recent_limit=recent_limit, dry_run=dry_run, on_event=on_event,
     )

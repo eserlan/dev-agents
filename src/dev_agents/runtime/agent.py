@@ -22,6 +22,7 @@ from dev_agents.runtime.retention import remove_older_than
 
 # Shared by PR review/fix and issue-fix queues, including GUI enhancements.
 CODEX_MODEL = "gpt-6-luna"
+AGY_MODEL = "gemini-4-hydrogen-medium"
 
 # Agents run validation tooling (node, bunx, fallow, ...) that caches under $TMPDIR. On a
 # typical Linux desktop /tmp is RAM-backed and often quota-limited, and those caches are
@@ -142,14 +143,29 @@ def provider_command(
             "json",
         ]
     if provider == "agy":
+        # The prompt arrives on stdin; JSON output carries the final response and any
+        # structured output, which run_agent unpacks into the log and last-message file.
         timeout_minutes = max(1, ceil(timeout_seconds / 60))
+        effort = reasoning_effort or "medium"
+        chosen_model = model or AGY_MODEL
+        for suffix in ("-low", "-medium", "-high", "-xhigh"):
+            if chosen_model.endswith(suffix):
+                base = chosen_model[: -len(suffix)]
+                mapped_effort = "high" if effort == "max" else effort
+                if "carbon" in base and mapped_effort == "xhigh":
+                    mapped_effort = "high"
+                chosen_model = f"{base}-{mapped_effort}"
+                effort = mapped_effort
+                break
         return [
             "agy",
-            "--print",
-            prompt,
-            "--model=gemini-3.8-flash-low",
-            "--effort=low",
             "--dangerously-skip-permissions",
+            "--model",
+            chosen_model,
+            "--effort",
+            effort,
+            "--output-format",
+            "json",
             f"--print-timeout={timeout_minutes}m0s",
         ]
     if provider == "muse":
@@ -166,10 +182,10 @@ def provider_command(
     return [provider, "-p", prompt]
 
 
-def _unpack_claude_output(
-    output: str, stream: TextIO, last_message_path: Path | None, structured: bool
+def _unpack_json_output(
+    provider: str, output: str, stream: TextIO, last_message_path: Path | None, structured: bool
 ) -> None:
-    """Write Claude's final message to the log as text and save it like Codex's last message.
+    """Write a JSON provider's final message to the log as text and save it like Codex's last message.
 
     Callers read report lines (``SUMMARY: ...``) from the log as plain text, as before.
     """
@@ -180,19 +196,21 @@ def _unpack_claude_output(
     if not isinstance(payload, dict):
         stream.write(output)
         return
-    message = str(payload.get("result") or "")
+    raw_message = payload.get("result") if provider == "claude" else payload.get("response")
+    message = str(raw_message or "")
     stream.write(f"{message}\n")
-    # Codex prints its token total in the log; keep Claude's run statistics there too, so the
+    # Codex prints its token total in the log; keep JSON providers' run statistics there too, so the
     # depth of a run (turns, tokens, denied tools) can be compared across providers.
     stats = {key: payload.get(key) for key in (
-        "num_turns", "duration_ms", "usage", "total_cost_usd", "permission_denials", "is_error",
+        "num_turns", "duration_ms", "duration_seconds", "usage", "total_cost_usd",
+        "permission_denials", "is_error", "status",
     ) if key in payload}
     if stats:
-        stream.write(f"=== claude run stats {json.dumps(stats, sort_keys=True)} ===\n")
+        stream.write(f"=== {provider} run stats {json.dumps(stats, sort_keys=True)} ===\n")
     if last_message_path is not None:
-        output = payload.get("structured_output") if structured else None
+        structured_value = payload.get("structured_output") if structured else None
         last_message_path.write_text(
-            json.dumps(output) if output is not None else message, encoding="utf-8"
+            json.dumps(structured_value) if structured_value is not None else message, encoding="utf-8"
         )
 
 
@@ -309,8 +327,8 @@ def run_agent(
         run_start = stream.tell()
         scope = f"dev-agents-run-{uuid4().hex}.scope" if _user_systemd_available() else None
         prompt_stream = None
-        claude_output = None
-        if provider in ("codex", "claude"):
+        json_output = None
+        if provider in ("codex", "claude", "agy"):
             prompt_stream = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")  # noqa: SIM115 - closed immediately after spawn in finally
             prompt_stream.write(prompt)
             prompt_stream.seek(0)
@@ -325,37 +343,37 @@ def run_agent(
                 **({"resume_session": resume_session} if resume_session else {}),
             )
             if read_only:
-                if provider not in ("codex", "claude"):
-                    raise ValueError("read_only auditing requires the Codex or Claude provider")
+                if provider not in ("codex", "claude", "agy"):
+                    raise ValueError("read_only auditing requires the Codex, Claude, or Agy provider")
                 command = provider_command(provider, prompt, timeout_seconds, reasoning_effort, model, read_only=True)
             if last_message_path is not None:
-                if provider not in ("codex", "claude"):
-                    raise ValueError("last_message_path requires the Codex or Claude provider")
+                if provider not in ("codex", "claude", "agy"):
+                    raise ValueError("last_message_path requires the Codex, Claude, or Agy provider")
                 last_message_path.parent.mkdir(parents=True, exist_ok=True)
                 if provider == "codex":
                     command.extend(["--output-last-message", str(last_message_path)])
             if output_schema_path is not None:
                 if provider == "codex":
                     command.extend(["--output-schema", str(output_schema_path)])
-                elif provider == "claude":
+                elif provider in ("claude", "agy"):
                     command.extend(["--json-schema", output_schema_path.read_text(encoding="utf-8")])
                 else:
-                    raise ValueError("output_schema_path requires the Codex or Claude provider")
+                    raise ValueError("output_schema_path requires the Codex, Claude, or Agy provider")
             if scope is not None:
                 command = [
                     "systemd-run", "--user", "--scope", "--quiet", "--collect",
                     f"--unit={scope}", "--property=TimeoutStopSec=5s", "--", *command,
                 ]
-            # Claude's JSON result is unpacked into the log afterwards; its stderr still streams.
-            if provider == "claude":
-                claude_output = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")  # noqa: SIM115 - closed after unpacking
+            # Claude and Agy JSON results are unpacked into the log afterwards; stderr still streams.
+            if provider in ("claude", "agy"):
+                json_output = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")  # noqa: SIM115 - closed after unpacking
             process = subprocess.Popen(
                 command,
                 cwd=cwd,
                 env=_agent_environment(),
                 stdin=prompt_stream,
-                stdout=claude_output or stream,
-                stderr=stream if claude_output else subprocess.STDOUT,
+                stdout=json_output or stream,
+                stderr=stream if json_output else subprocess.STDOUT,
                 text=True,
                 start_new_session=True,
             )
@@ -395,10 +413,12 @@ def run_agent(
             except (OSError, subprocess.TimeoutExpired) as error:
                 raise AgentCleanupError("Could not confirm agent shutdown") from error
         returncode = process.wait()
-        if claude_output is not None:
-            with claude_output:
-                claude_output.seek(0)
-                _unpack_claude_output(claude_output.read(), stream, last_message_path, output_schema_path is not None)
+        if json_output is not None:
+            with json_output:
+                json_output.seek(0)
+                _unpack_json_output(
+                    provider, json_output.read(), stream, last_message_path, output_schema_path is not None
+                )
         stream.write(f"=== agent finished exit={returncode} timed_out={timed_out} ===\n")
     sweep_agent_tmp()
     quota_exhausted = False
@@ -409,5 +429,10 @@ def run_agent(
         reset = usage_limit_reset(output, datetime.now().astimezone())
         if reset is not None:
             record_quota_block(provider, reset)
+            with log_path.open("a", encoding="utf-8") as stream:
+                stream.write(
+                    f"=== agent out of tokens/quota provider={provider}: "
+                    f"cannot complete job until {reset.isoformat()} ===\n"
+                )
             quota_exhausted = True
     return AgentResult(returncode=returncode, timed_out=timed_out, quota_exhausted=quota_exhausted)
