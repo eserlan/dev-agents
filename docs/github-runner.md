@@ -64,3 +64,15 @@ sudo userdel -r ghrunner
 ```
 
 Coverage Deploy then waits in the queue until a runner with the label comes back.
+
+# GitHub Actions runner for LearBear nightly E2E
+
+A second runner on this PC runs LearBear's `nightly-e2e.yml` (eserlan/LearBear#760). It is set up
+like the one above, with its own user (`ghrunner-lb`), home (`/var/lib/github-runner-lear-bear`),
+label (`dev-agents-e2e`) and unit (`github-runner-lear-bear.service`). It also needs a system
+Node and Chromium's libraries, which the script installs with pacman.
+
+```bash
+ops/github-runner/setup-lear-bear-runner.sh
+gh workflow run nightly-e2e.yml -R eserlan/LearBear
+```

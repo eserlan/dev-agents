@@ -1,0 +1,38 @@
+[Unit]
+Description=GitHub Actions runner for eserlan/LearBear (nightly E2E)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ghrunner-lb
+Group=ghrunner-lb
+WorkingDirectory=/var/lib/github-runner-lear-bear/actions-runner
+# run.sh restarts the listener itself after a runner self-update.
+ExecStart=/var/lib/github-runner-lear-bear/actions-runner/run.sh
+# System tools only: gh, git, jq, curl and node come from pacman. Bun is
+# installed per job by the workflow's setup steps.
+Environment=PATH=/usr/local/bin:/usr/bin
+Restart=always
+RestartSec=30
+# As in the runner's own service template: let a running job finish on stop.
+KillMode=process
+KillSignal=SIGTERM
+TimeoutStopSec=5min
+
+# Jobs run code from the repository. Keep them away from /home, where the
+# agents' gh, SSH and model credentials live, and from the rest of the system.
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/github-runner-lear-bear
+PrivateTmp=yes
+# Hide other users' processes (and their command lines) from jobs.
+ProtectProc=invisible
+NoNewPrivileges=yes
+
+# Give way to the dev-agents work on this PC.
+Nice=10
+CPUWeight=50
+IOWeight=50
+
+[Install]
+WantedBy=multi-user.target
