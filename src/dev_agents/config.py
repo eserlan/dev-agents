@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class IssueFixerConfig(BaseModel):
@@ -176,6 +177,35 @@ class BlueskyRemindersConfig(BaseModel):
     mirror_to_instagram: bool = False
 
 
+class InstagramHashtagsConfig(BaseModel):
+    """Project hashtags for Instagram captions, which must carry 3–5 of them."""
+
+    model_config = ConfigDict(frozen=True)
+
+    # Used when the copy has too few of its own; list at least three.
+    defaults: list[str] = Field(default_factory=list)
+    # Tag -> keywords; the tag is added when a keyword appears as a whole word in the
+    # post's copy, title, page path or image description.
+    contextual: dict[str, list[str]] = Field(default_factory=dict)
+
+    @field_validator("defaults")
+    @classmethod
+    def _clean_defaults(cls, tags: list[str]) -> list[str]:
+        return [_clean_hashtag(tag) for tag in tags]
+
+    @field_validator("contextual")
+    @classmethod
+    def _clean_contextual(cls, mapping: dict[str, list[str]]) -> dict[str, list[str]]:
+        return {_clean_hashtag(tag): keywords for tag, keywords in mapping.items()}
+
+
+def _clean_hashtag(value: str) -> str:
+    tag = value.strip().removeprefix("#")
+    if not re.fullmatch(r"\w*[^\W\d_]\w*", tag):
+        raise ValueError(f"invalid hashtag: {value!r}")
+    return tag
+
+
 class ReleaseCommsConfig(BaseModel):
     """Opt-in configuration for the release communications workflow."""
 
@@ -222,6 +252,7 @@ class ReleaseCommsConfig(BaseModel):
     content_queue: ContentQueueConfig | None = None
     instagram_image_backfill: InstagramImageBackfillConfig | None = None
     bluesky_reminders: BlueskyRemindersConfig | None = None
+    instagram_hashtags: InstagramHashtagsConfig = Field(default_factory=InstagramHashtagsConfig)
 
 
 class PrFixerConfig(BaseModel):

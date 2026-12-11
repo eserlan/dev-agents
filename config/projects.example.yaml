@@ -134,6 +134,18 @@ projects:
       #   hashtags: [TTRPG, worldbuilding]
       #   # Same text and image to Instagram; pacing still follows Bluesky.
       #   mirror_to_instagram: true
+      # Required for Instagram: every caption carries 3-5 hashtags. The copy's own tags come
+      # first, then contextual tags whose keywords appear in the post, then the defaults.
+      instagram_hashtags:
+        defaults: [TTRPG, Worldbuilding, GameMaster]
+        contextual:
+          MagicSystem: [magic, spell, wizard]
+          Fantasy: [fantasy, dragon, elf]
+          SciFi: [sci-fi, starship, space station]
+          Cyberpunk: [cyberpunk, netrunner]
+          HorrorRPG: [horror, haunted, vampire]
+          Heist: [heist]
+          SoloRPG: [solo rpg, solo campaign]
       scheduler_poll_seconds: 30
       webhook_path: /release-comms
       webhook_secret_env: RELEASE_COMMS_SECRET

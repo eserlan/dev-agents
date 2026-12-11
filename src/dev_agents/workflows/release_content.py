@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from dev_agents.config import InstagramHashtagsConfig
 from dev_agents.runtime import repo_git_lock, run_agent, run_with_fallback
 
 
@@ -373,7 +374,7 @@ def _bluesky_draft(item: dict[str, Any]) -> dict[str, str]:
         "image": str(item.get("image", "")).strip(),
     }
     # Art direction only feeds image generation; keep it out of drafts that lack it.
-    for key in ("imageBrief", "imageStyle"):
+    for key in ("imageBrief", "imageStyle", "instagramCaption"):
         value = str(item.get(key, "")).strip()
         if value:
             draft[key] = value
@@ -953,6 +954,23 @@ def _writer_context(
     }
 
 
+def _instagram_caption_request(hashtags: InstagramHashtagsConfig) -> str:
+    inspiration = " ".join(
+        f"#{tag}" for tag in dict.fromkeys([*hashtags.defaults, *hashtags.contextual])
+    )
+    return (
+        "\n\nAlso give every post an `instagramCaption` string for the same feature, in the same "
+        "voice. It is not bound by the 300 character limit; leave out the link, which is added "
+        "for you. End it with 3-5 hashtags that fit this particular post."
+        + (
+            f" These show the kind of subjects the project tags, as inspiration, not a fixed "
+            f"list: {inspiration}"
+            if inspiration
+            else ""
+        )
+    )
+
+
 def run_shortform_writer_pass(
     *,
     repo: Path,
@@ -965,14 +983,20 @@ def run_shortform_writer_pass(
     run_id: str,
     timeout_seconds: float,
     recent_posts: str = "(none)",
+    instagram_hashtags: InstagramHashtagsConfig | None = None,
 ) -> list[dict[str, str]]:
-    """Run the shortform (Bluesky) writer skill pass."""
+    """Run the shortform (Bluesky) writer skill pass.
+
+    Passing ``instagram_hashtags`` also asks for an Instagram caption per post.
+    """
     context = _writer_context(evaluator, delta, recent_posts)
     known = load_asset_inventory(repo)
     context["known_assets"] = "\n".join(f"- {key}" for key in known) or "(none listed)"
     styles = load_image_styles(repo)
     context["image_styles"] = "\n".join(f"- {style}" for style in styles) or "(none listed)"
     prompt = render_template(load_skill_prompt("release-shortform"), context)
+    if instagram_hashtags is not None:
+        prompt += _instagram_caption_request(instagram_hashtags)
     output = _run_pass(
         repo=repo,
         prompt=prompt,
