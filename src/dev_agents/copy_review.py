@@ -18,6 +18,7 @@ from dev_agents.pr_fixer import _log
 from dev_agents.runtime import StateRepository, run_agent
 from dev_agents.runtime.agent import AgentResult
 from dev_agents.runtime.github import GitHubError, gh, gh_json
+from dev_agents.runtime.quota import format_quota_exhaustion, quota_blocked_until
 
 
 class EditorialFinding(BaseModel):
@@ -79,6 +80,8 @@ _DIFF_FILE = re.compile(r"^diff --git a/(.*?) b/(.*?)$", re.MULTILINE)
 # bands describe the article, the caps tie the number to the findings: the
 # two cannot contradict each other. Project-specific anchor examples belong
 # in the target repository's own review instructions.
+MAX_CORRECTION_ATTEMPTS = 2
+
 SCORING_GUIDE = """Score the article against these bands:
 - 9-10: publish as-is. Distinctive, correct, runnable tonight; remaining notes are cosmetic.
 - 8.5: publish-ready. Minor suggestions only; no material weakness in correctness,
@@ -120,6 +123,7 @@ def _prompt(
     existing_issues: list[dict[str, Any]],
     correction_issue: dict[str, Any] | None = None,
     correction_verification: bool = False,
+    correction_attempt: int = 1,
 ) -> str:
     if correction_verification:
         task = "Run targeted verification of the merged copy-fix and whole-article coherence."
@@ -139,6 +143,7 @@ Workflow context:
 - Original implementation issue: {json.dumps(original_issue, ensure_ascii=False)}
 - Existing relevant issues: {json.dumps(existing_issues, ensure_ascii=False)}
 - Copy-fix issue to verify: {json.dumps(correction_issue, ensure_ascii=False)}
+- Correction attempt under verification: {correction_attempt} of {MAX_CORRECTION_ATTEMPTS}
 
 Complete article sources, including their metadata:
 {pages}
@@ -189,9 +194,11 @@ Inspection protocol:
   criteria with the corrected source at this exact merge revision. Check correction-induced
   repetition, weakened examples and disrupted flow across the complete current article. Preserve
   earlier factual and agency fixes. Return clean only when the original blocking findings AND
-  whole-article coherence checks pass. Do not start another full-review/correction loop; unresolved
-  or new material coherence defects require needs_human_review. Group overlapping edits and give
-  a concise trim/rewrite scope so a human can act without inventing another review architecture.
+  whole-article coherence checks pass. If only remaining or new material blocking findings are
+  left and they are fixable from the available evidence, propose one focused follow-up copy-fix
+  issue covering only those findings (do not re-litigate resolved points); the daemon allows at
+  most {MAX_CORRECTION_ATTEMPTS} correction cycles in total and routes anything beyond that, or
+  anything unverifiable, to a human. Group overlapping edits and give a concise trim/rewrite scope.
 - Investigate neighbouring content and current implemented product behaviour as needed. Use read-only
   GitHub CLI/API calls or local source. This local checkout can lag staging; verify relevant content
   at revision {merge_sha} or the current staging ref rather than assuming the checkout is current.
@@ -208,15 +215,16 @@ Inspection protocol:
 The daemon owns GitHub publication. Do not create or edit issues, comments, articles, branches,
 configuration or commits. Return a proposal for the daemon to publish with the copy-fix label.
 Set verdict to clean when no blocking finding remains. Set changes_required when blocking findings
-need a focused copy-fix issue. Set needs_human_review when evidence or access is insufficient, or a
-merged copy-fix has not resolved blocking findings. Include all blocking and optional suggestions in
+need a focused copy-fix issue, including remaining fixable findings in a copy-fix verification.
+Set needs_human_review when evidence or access is insufficient or findings are not fixable from
+the available evidence. Include all blocking and optional suggestions in
 findings with severity, category, source location, quoted evidence, reader impact and actionable fix.
 If blocking improvements warrant a new issue, provide a specific issue_title and consolidated
 issue_body containing context, strengths to preserve, quoted problems and locations, why they matter,
 proposed improvements, acceptance criteria, Answer URL(s), original issue and implementation PR.
 If an open issue already covers the same blocking criticism, set existing_issue_url and leave
-issue_title and issue_body null. For copy-fix verification, never create another issue: set
-needs_human_review for unresolved blocking findings. If no blocking change is needed, leave
+issue_title and issue_body null. For copy-fix verification, propose a follow-up issue only for
+remaining or new material blocking findings; the daemon enforces the two-cycle bound. If no blocking change is needed, leave
 issue_title, issue_body and existing_issue_url null. Cosmetic alternatives alone do not warrant an
 issue. Preserve British English and avoid unnecessary article expansion.
 
@@ -246,13 +254,8 @@ def _parse_assessment(
     output: str, *, require_coherence: bool = False, correction_verification: bool = False
 ) -> AnswerQualityAssessment:
     assessment = AnswerQualityAssessment.model_validate_json(output.strip())
-    # The bounded workflow owns routing. A reviewer may propose another issue despite the
-    # prompt; retain its findings but never turn correction verification into a new fix loop.
-    if correction_verification and assessment.verdict != "clean":
-        assessment = assessment.model_copy(update={
-            "verdict": "needs_human_review", "issue_title": None,
-            "issue_body": None, "existing_issue_url": None,
-        })
+    # Verification may propose one bounded follow-up issue (#23); the daemon,
+    # not the reviewer, enforces the two-cycle cap when routing it.
     if any(
         value is not None and not value.strip()
         for value in (assessment.issue_title, assessment.issue_body, assessment.existing_issue_url)
@@ -401,26 +404,60 @@ error (capping the score at 7.0), false for any other kind of finding.
 """
     log_path.parent.mkdir(parents=True, exist_ok=True)
     assessment_path = log_path.with_suffix(".assessment.json")
-    result: AgentResult = run_agent(
-        "codex",
+    _run_copy_review_agent(
+        settings,
         prompt,
         cwd=worktree,
         log_path=log_path,
-        timeout_seconds=settings.timeout_minutes * 60,
-        reasoning_effort=settings.reasoning_effort,
-        model=settings.model,
-        last_message_path=assessment_path,
+        assessment_path=assessment_path,
+        label="draft reviewer",
     )
-    if result.returncode != 0 or result.timed_out:
-        raise RuntimeError(
-            f"draft reviewer failed (returncode={result.returncode}, "
-            f"timed_out={result.timed_out})"
-        )
     assessment = _parse_assessment(
         assessment_path.read_text(encoding="utf-8"), require_coherence=True
     )
     assessment_path.write_text(assessment.model_dump_json(indent=2) + "\n", encoding="utf-8")
     return assessment
+
+
+def _run_copy_review_agent(
+    settings: CopyReviewConfig,
+    prompt: str,
+    *,
+    cwd: Path,
+    log_path: Path,
+    assessment_path: Path,
+    label: str,
+) -> None:
+    """Run the copy reviewer through Codex and any configured fallbacks."""
+    chain: list[tuple[str, str | None, str | None]] = [
+        ("codex", settings.model, settings.reasoning_effort),
+        *(
+            (entry.provider, entry.model, entry.reasoning_effort or settings.reasoning_effort)
+            for entry in settings.resolved_fallbacks()
+            if entry.provider != "codex"
+        ),
+    ]
+    last_result: AgentResult | None = None
+    for provider, model, effort in chain:
+        last_result = run_agent(
+            provider,
+            prompt,
+            cwd=cwd,
+            log_path=log_path,
+            timeout_seconds=settings.timeout_minutes * 60,
+            reasoning_effort=effort,
+            model=model,
+            last_message_path=assessment_path,
+        )
+        if last_result.returncode == 0 and not last_result.timed_out:
+            return
+    providers = [provider for provider, _model, _effort in chain]
+    if all(quota_blocked_until(provider) is not None for provider in providers):
+        raise RuntimeError(f"{label} failed: {format_quota_exhaustion(providers)}")
+    raise RuntimeError(
+        f"{label} failed (returncode={last_result.returncode if last_result else None}, "
+        f"timed_out={last_result.timed_out if last_result else False})"
+    )
 
 
 def _correction_status_comment(
@@ -496,6 +533,128 @@ def _answer_page_paths(diff: str, patterns: list[str]) -> list[str]:
             if "new file mode" in section:
                 added.append(path)
     return added or pages
+
+
+_LINK_ENTRY = re.compile(r"""^["'][a-z0-9]+(?:-[a-z0-9]+)*["'],?$""")
+
+
+def _diff_changed_lines(diff: str) -> dict[str, list[str]]:
+    """Changed (+/-) payload lines per file path in a unified diff."""
+    changed: dict[str, list[str]] = {}
+    for section in re.split(r"(?=^diff --git )", diff, flags=re.MULTILINE):
+        match = _DIFF_FILE.search(section)
+        if not match:
+            continue
+        lines = [
+            line[1:].strip()
+            for line in section.splitlines()
+            if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))
+        ]
+        changed[match.group(2)] = lines
+    return changed
+
+
+def _is_link_only_change(lines: list[str]) -> bool:
+    """True when every changed line is a quoted link-list entry (slug/intent).
+
+    Reciprocal-link edits in sibling Answers (one added slug in a
+    ``relatedAnswers`` list, one discovery intent) must not re-trigger a
+    full editorial review of that sibling; anything with prose is substantive.
+    """
+    return bool(lines) and all(_LINK_ENTRY.match(line) for line in lines)
+
+
+ANSWER_EDITORIAL_WORKFLOW = "answer-editorial"
+
+
+def answer_slug(path: str) -> str:
+    """The stable per-Answer identity: the page file stem (its URL slug)."""
+    return Path(path).stem
+
+
+def _group_page_sources(
+    page_sources: list[tuple[str, str]],
+) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Group changed files by Answer slug, preserving first-seen order.
+
+    Companion files (e.g. ``pages/metadata/<slug>.ts``) share the article's
+    slug; they are part of that Answer's review, not a separate Answer.
+    """
+    groups: dict[str, list[tuple[str, str]]] = {}
+    for path, source in page_sources:
+        groups.setdefault(answer_slug(path), []).append((path, source))
+    return list(groups.items())
+
+
+def _answer_editorial_run_id(slug: str, source_revision: str) -> str:
+    digest = hashlib.sha256(source_revision.encode()).hexdigest()[:16]
+    return f"{slug}-{digest}"
+
+
+def _record_answer_editorial(
+    state: StateRepository,
+    *,
+    slug: str,
+    metadata: dict[str, Any],
+    status: str = "completed",
+    error: str | None = None,
+) -> None:
+    """Persist one Answer's editorial verdict, keyed by slug + exact source revision."""
+    run_id = _answer_editorial_run_id(slug, str(metadata.get("source_revision", "")))
+    claim = state.claim_run(
+        ANSWER_EDITORIAL_WORKFLOW,
+        run_id,
+        metadata={"slug": slug, "source_revision": metadata.get("source_revision")},
+    )
+    if not claim.claimed:
+        return
+    state.complete_run(
+        ANSWER_EDITORIAL_WORKFLOW, run_id, status=status, error=error, metadata=metadata
+    )
+
+
+def answer_editorial_status(
+    state: StateRepository, slug: str, source_revision: str | None = None
+) -> dict[str, Any] | None:
+    """Latest editorial verdict for one Answer, optionally for an exact revision.
+
+    Returns None when no verdict exists for the requested revision (unknown),
+    and marks a revision-specific verdict ``stale`` once a newer revision of
+    the same Answer has been reviewed.
+    """
+    records = [
+        record
+        for record in state.list_runs(ANSWER_EDITORIAL_WORKFLOW, limit=1000)
+        if record.metadata.get("slug") == slug
+    ]
+    if not records:
+        return None
+    latest = records[0]
+    if source_revision is None:
+        return {**latest.metadata, "stale": False}
+    match = next(
+        (r for r in records if r.metadata.get("source_revision") == source_revision),
+        None,
+    )
+    if match is None:
+        return None
+    return {**match.metadata, "stale": match.run_id != latest.run_id}
+
+
+def _correction_attempt(state: StateRepository, slug: str, issue_url: Any) -> int:
+    """Which correction cycle the given copy-fix issue belongs to (1-based)."""
+    if not issue_url:
+        return 1
+    for record in state.list_runs(ANSWER_EDITORIAL_WORKFLOW, limit=1000):
+        if (
+            record.metadata.get("slug") == slug
+            and record.metadata.get("issue_url") == issue_url
+        ):
+            try:
+                return max(1, int(record.metadata.get("correction_attempt") or 1))
+            except (TypeError, ValueError):
+                return 1
+    return 1
 
 
 def review_merged_answer(
@@ -574,6 +733,18 @@ def review_merged_answer(
         diff = gh(project.repo, "pr", "diff", str(number), timeout=120)
         paths = _answer_page_paths(diff, settings.page_globs)
         if not paths:
+            if not is_answer_merge(pr, settings):
+                state.complete_run(
+                    "answer-copy-review",
+                    run_id,
+                    metadata={
+                        "result": "skipped-non-answer-pr",
+                        "pull_request": number,
+                        "source_revision": merge_sha,
+                    },
+                )
+                _log(f"copy-review PR={number} skipped=no-answer-files")
+                return False
             status = "needs_human_review"
             state.complete_run(
                 "answer-copy-review",
@@ -604,7 +775,7 @@ def review_merged_answer(
                 _log(f"copy-review PR={number} status-comment-failed error={comment_error}")
             return True
         _log(f"copy-review PR={number} started model={settings.model} pages={paths}")
-        pages = []
+        page_sources: list[tuple[str, str]] = []
         for path in paths:
             content = gh_json(
                 project.repo,
@@ -616,7 +787,7 @@ def review_merged_answer(
                 f"ref={merge_sha}",
             )
             source = base64.b64decode(content["content"]).decode("utf-8")
-            pages.append(f"File: {path}\n```\n{source}\n```")
+            page_sources.append((path, source))
         instructions = _load_instructions(project, settings)
 
         relevant: dict[str, dict[str, Any]] = {}
@@ -670,6 +841,11 @@ def review_merged_answer(
                 original_issue = {"number": source_number, "unavailable": str(error)}
         originating_review_run = None
         originating_review_revision = None
+        originating_record = None
+        # Slugs the correction under review was created for; None keeps the
+        # legacy behaviour (every changed Answer is the target) when the
+        # originating review cannot be recovered.
+        target_slugs: set[str] | None = None
         implementation_issue = original_issue if not correction_verification else None
         if correction_verification and original_issue:
             review_marker = re.search(
@@ -690,6 +866,17 @@ def review_merged_answer(
                 if originating_record is not None:
                     originating_review_run = originating_record.run_id
                     implementation_issue = originating_record.metadata.get("original_issue")
+                    origin_pages = originating_record.metadata.get("pages")
+                    if isinstance(origin_pages, list) and origin_pages:
+                        target_slugs = {answer_slug(str(p)) for p in origin_pages}
+            if target_slugs is None and issue_url:
+                recorded = {
+                    str(r.metadata["slug"])
+                    for r in state.list_runs(ANSWER_EDITORIAL_WORKFLOW, limit=1000)
+                    if r.metadata.get("issue_url") == issue_url and r.metadata.get("slug")
+                }
+                if recorded:
+                    target_slugs = recorded
             if implementation_issue is None:
                 brief_reference = re.search(
                     r"(?:original|initial)\s+(?:implementation\s+)?(?:issue|request)\s*:?\s*#(\d+)",
@@ -712,43 +899,285 @@ def review_merged_answer(
         log_path = (
             root / f"answer-copy-{number}-{merge_sha[:12]}-attempt-{claim.record.attempt}.log"
         )
-        assessment_path = log_path.with_suffix(".assessment.json")
-        result: AgentResult = run_agent(
-            "codex",
-            _prompt(
-                number,
-                str(pr.get("html_url", "")),
-                "\n\n".join(pages),
-                instructions=instructions,
-                merge_sha=merge_sha,
-                pr_body=str(pr.get("body", "")),
-                original_issue=implementation_issue,
-                existing_issues=list(relevant.values()),
-                correction_issue=original_issue if correction_verification else None,
-                correction_verification=correction_verification,
-            ),
-            cwd=project.repo,
-            log_path=log_path,
-            timeout_seconds=settings.timeout_minutes * 60,
-            reasoning_effort=settings.reasoning_effort,
-            model=settings.model,
-            last_message_path=assessment_path,
-        )
-        if result.returncode != 0 or result.timed_out:
-            raise RuntimeError(
-                f"copy reviewer failed (returncode={result.returncode}, "
-                f"timed_out={result.timed_out})"
+        # Each Answer is reviewed and recorded independently (slug + exact
+        # source revision); the PR run below only summarises named results.
+        changed_lines = _diff_changed_lines(diff)
+        answers: dict[str, dict[str, Any]] = {}
+        for slug, slug_pages in _group_page_sources(page_sources):
+            path = slug_pages[0][0]
+            verification = correction_verification and (
+                target_slugs is None or slug in target_slugs
             )
-        assessment = _parse_assessment(
-            assessment_path.read_text(encoding="utf-8"), require_coherence=True,
-            correction_verification=correction_verification,
+            was_verification = verification
+            if correction_verification and not verification and all(
+                _is_link_only_change(changed_lines.get(p, [])) for p, _s in slug_pages
+            ):
+                # Link-only sibling touch in a correction PR: record the
+                # exemption instead of re-reviewing the sibling article.
+                exempt_metadata: dict[str, Any] = {
+                    "slug": slug,
+                    "page": path,
+                    "pages": [p for p, _s in slug_pages],
+                    "editorial_status": "exempt_link_only",
+                    "score": None,
+                    "pull_request": number,
+                    "source_revision": merge_sha,
+                    "original_issue": implementation_issue,
+                    "correction_verification": False,
+                    "correction_attempt": None,
+                    "result": "exempt-link-only",
+                }
+                _record_answer_editorial(state, slug=slug, metadata=exempt_metadata)
+                answers[slug] = {
+                    "editorial_status": "exempt_link_only",
+                    "score": None,
+                    "result": "exempt-link-only",
+                    "issue_url": None,
+                    "page": path,
+                    "correction_verification": False,
+                    "correction_attempt": None,
+                    "assessment": None,
+                    "assessment_path": None,
+                }
+                _log(
+                    f"copy-review PR={number} answer={slug} "
+                    "status=exempt_link_only result=exempt-link-only"
+                )
+                continue
+            attempt = (
+                _correction_attempt(
+                    state,
+                    slug,
+                    original_issue.get("url") if original_issue else None,
+                )
+                if verification
+                else 0
+            )
+            assessment_path = log_path.with_suffix(f".{slug}.assessment.json")
+            _run_copy_review_agent(
+                settings,
+                _prompt(
+                    number,
+                    str(pr.get("html_url", "")),
+                    "\n\n".join(
+                        f"File: {p}\n```\n{s}\n```" for p, s in slug_pages
+                    ),
+                    instructions=instructions,
+                    merge_sha=merge_sha,
+                    pr_body=str(pr.get("body", "")),
+                    original_issue=implementation_issue,
+                    existing_issues=list(relevant.values()),
+                    correction_issue=original_issue if verification else None,
+                    correction_verification=verification,
+                    correction_attempt=attempt if verification else 1,
+                ),
+                cwd=project.repo,
+                log_path=log_path,
+                assessment_path=assessment_path,
+                label="copy reviewer",
+            )
+            assessment = _parse_assessment(
+                assessment_path.read_text(encoding="utf-8"), require_coherence=True,
+                correction_verification=verification,
+            )
+            assessment_path.write_text(
+                assessment.model_dump_json(indent=2) + "\n", encoding="utf-8"
+            )
+            answer_metadata: dict[str, Any] = {
+                "assessment": assessment.model_dump(),
+                "assessment_path": str(assessment_path),
+                "slug": slug,
+                "page": path,
+                "pages": [p for p, _s in slug_pages],
+                "editorial_status": assessment.verdict,
+                "score": assessment.score,
+                "pull_request": number,
+                "source_revision": merge_sha,
+                "original_issue": implementation_issue,
+                "correction_verification": verification,
+                "correction_attempt": attempt if verification else None,
+                "editorial_round": attempt if verification else 0,
+                "correction_issue_url": original_issue.get("url")
+                if verification and original_issue
+                else None,
+                "originating_review_run": originating_review_run,
+                "originating_review_revision": originating_review_revision,
+            }
+            _log(
+                f"copy-review PR={number} answer={slug} status={assessment.verdict} "
+                f"score={assessment.score}/10 verification={verification}"
+            )
+            result: str
+            issue_url: str | None = None
+            routed_to_issue = False
+            if verification:
+                comment = _correction_status_comment(number, merge_sha, assessment)
+                comment_marker = (
+                    f"<!-- dev-agents:answer-copy-verification merge={merge_sha} -->"
+                )
+                _publish_pr_status_comment(project, number, comment_marker, comment)
+                if assessment.verdict == "clean":
+                    result = "correction-verified"
+                elif (
+                    assessment.verdict == "changes_required"
+                    and attempt < MAX_CORRECTION_ATTEMPTS
+                    and (assessment.issue_title or assessment.existing_issue_url)
+                ):
+                    # Bounded second cycle (#23): route the focused follow-up
+                    # issue through the shared issue handling below.
+                    routed_to_issue = True
+                    result = ""
+                    verification = False
+                else:
+                    result = "correction-needs-human-review"
+                    if assessment.verdict == "changes_required":
+                        answer_metadata["editorial_status"] = "needs_human_review"
+            if routed_to_issue or not was_verification:
+                if assessment.verdict == "needs_human_review":
+                    result = "needs-human-review"
+                    status_marker = (
+                        f"<!-- dev-agents:answer-copy-review-status merge={merge_sha} -->"
+                    )
+                    _publish_pr_status_comment(
+                        project,
+                        number,
+                        status_marker,
+                        f"{status_marker}\n\n### Answer editorial review: `needs_human_review`\n\n"
+                        f"Reviewed staging commit `{merge_sha}`. The review could not verify readiness.\n\n"
+                        f"Limitations: {'; '.join(assessment.limitations) or 'Review evidence incomplete.'}",
+                    )
+                elif assessment.verdict == "changes_required" and not (
+                    assessment.issue_title or assessment.existing_issue_url
+                ):
+                    result = "blocking-findings-without-copy-fix-proposal"
+                    answer_metadata["editorial_status"] = "needs_human_review"
+                    status_marker = (
+                        f"<!-- dev-agents:answer-copy-review-status merge={merge_sha} -->"
+                    )
+                    _publish_pr_status_comment(
+                        project,
+                        number,
+                        status_marker,
+                        f"{status_marker}\n\n### Answer editorial review: `needs_human_review`\n\n"
+                        f"Blocking findings were reported without a usable copy-fix proposal for staging "
+                        f"commit `{merge_sha}`. See the structured review in daemon state and logs.",
+                    )
+                elif assessment.existing_issue_url:
+                    existing_url = assessment.existing_issue_url
+                    if not project.github or not existing_url.startswith(
+                        f"https://github.com/{project.github}/issues/"
+                    ):
+                        raise ValueError(
+                            "quality reviewer returned an issue outside the target repository"
+                        )
+                    existing_issue = gh_json(
+                        project.repo,
+                        "issue",
+                        "view",
+                        existing_url,
+                        "--json",
+                        "state,labels",
+                    )
+                    if existing_issue["state"] != "OPEN":
+                        raise ValueError("quality reviewer tried to reuse a closed issue")
+                    if not any(
+                        label["name"] == "copy-fix" for label in existing_issue["labels"]
+                    ):
+                        gh(
+                            project.repo,
+                            "issue",
+                            "edit",
+                            existing_url,
+                            "--add-label",
+                            "copy-fix",
+                        )
+                    result = "existing-issue"
+                    issue_url = existing_url
+                elif assessment.issue_body is None:
+                    result = "no-findings"
+                else:
+                    issue_body = (
+                        f"{marker}\n\nRelated merged Answer: #{number} ({pr.get('html_url', '')})"
+                        f"\n\n{assessment.issue_body}"
+                    )
+                    title = str(assessment.issue_title)
+                    with tempfile.NamedTemporaryFile(
+                        "w", encoding="utf-8", suffix=".md"
+                    ) as body_file:
+                        body_file.write(issue_body)
+                        body_file.flush()
+                        created_url = gh(
+                            project.repo,
+                            "issue",
+                            "create",
+                            "--title",
+                            title,
+                            "--label",
+                            "copy-fix",
+                            "--body-file",
+                            body_file.name,
+                        )
+                    result = "issue-created"
+                    issue_url = created_url.strip()
+            if routed_to_issue:
+                answer_metadata["correction_attempt"] = attempt + 1
+                result = f"correction-round-{attempt + 1}-issued"
+            elif not was_verification and result in {"issue-created", "existing-issue"}:
+                answer_metadata["correction_attempt"] = 1
+            answer_metadata["result"] = result
+            if issue_url:
+                answer_metadata["issue_url"] = issue_url
+            _record_answer_editorial(state, slug=slug, metadata=answer_metadata)
+            answers[slug] = {
+                "editorial_status": answer_metadata["editorial_status"],
+                "score": assessment.score,
+                "result": result,
+                "issue_url": issue_url,
+                "page": path,
+                "correction_verification": was_verification,
+                "correction_attempt": answer_metadata.get("correction_attempt"),
+                "assessment": assessment.model_dump(),
+                "assessment_path": str(assessment_path),
+            }
+
+        verdicts = [entry["editorial_status"] for entry in answers.values()]
+        aggregate = (
+            "needs_human_review"
+            if "needs_human_review" in verdicts
+            else "changes_required"
+            if "changes_required" in verdicts
+            else "clean"
         )
-        assessment_path.write_text(assessment.model_dump_json(indent=2) + "\n", encoding="utf-8")
-        metadata = {
-            "assessment": assessment.model_dump(),
-            "assessment_path": str(assessment_path),
+        target_entries = [
+            entry
+            for slug, entry in answers.items()
+            if entry["correction_verification"]
+        ]
+        if correction_verification:
+            issued = next(
+                (
+                    e["result"]
+                    for e in target_entries
+                    if e["result"].startswith("correction-round-")
+                ),
+                None,
+            )
+            pr_result = (
+                "correction-verified"
+                if target_entries
+                and all(e["editorial_status"] == "clean" for e in target_entries)
+                else issued or "correction-needs-human-review"
+            )
+        elif len(answers) == 1:
+            pr_result = next(iter(answers.values()))["result"]
+        else:
+            pr_result = "mixed:" + ",".join(
+                f"{slug}={entry['result']}" for slug, entry in sorted(answers.items())
+            )
+        metadata: dict[str, Any] = {
+            "answers": answers,
             "pages": paths,
-            "editorial_status": assessment.verdict,
+            "editorial_status": aggregate,
             "pull_request": number,
             "source_revision": merge_sha,
             "original_issue": implementation_issue,
@@ -758,156 +1187,38 @@ def review_merged_answer(
             else None,
             "originating_review_run": originating_review_run,
             "originating_review_revision": originating_review_revision,
+            "result": pr_result,
         }
-        _log(
-            f"copy-review PR={number} status={assessment.verdict} score={assessment.score}/10 "
-            f"assessment={assessment.overall_assessment} "
-            f"most_important_improvement={assessment.most_important_improvement} "
-            f"report={assessment_path}"
-        )
-        _log(
-            f"copy-review PR={number} what_works={'; '.join(assessment.what_works)} "
-            f"findings={'; '.join(f'{finding.severity}:{finding.category}:{finding.location}' for finding in assessment.findings) or 'none'} "
-            f"limitations={'; '.join(assessment.limitations) or 'none'}"
-        )
+        if len(answers) == 1:
+            sole = next(iter(answers.values()))
+            metadata["assessment"] = sole["assessment"]
+            metadata["assessment_path"] = sole["assessment_path"]
+            if sole["issue_url"]:
+                metadata["issue_url"] = sole["issue_url"]
         if correction_verification:
-            comment = _correction_status_comment(number, merge_sha, assessment)
-            comment_marker = f"<!-- dev-agents:answer-copy-verification merge={merge_sha} -->"
-            _publish_pr_status_comment(project, number, comment_marker, comment)
-            if assessment.verdict != "clean":
-                state.complete_run(
-                    "answer-copy-review",
-                    run_id,
-                    metadata={
-                        **metadata,
-                        "result": "correction-needs-human-review",
-                        "source_copy_fix_issue": original_issue,
-                    },
-                )
-                _log(
-                    f"copy-review PR={number} status=needs_human_review "
-                    "reason=correction-unresolved-or-unverifiable"
-                )
-                return True
-            state.complete_run(
-                "answer-copy-review",
-                run_id,
-                metadata={
-                    **metadata,
-                    "result": "correction-verified",
-                    "source_copy_fix_issue": original_issue,
-                },
+            metadata["source_copy_fix_issue"] = original_issue
+        if len(answers) > 1:
+            summary_marker = (
+                f"<!-- dev-agents:answer-copy-review-summary merge={merge_sha} -->"
             )
-            _log(f"copy-review PR={number} status=clean result=correction-verified")
-            return True
-        if assessment.verdict == "needs_human_review":
-            state.complete_run(
-                "answer-copy-review",
-                run_id,
-                metadata={**metadata, "result": "needs-human-review"},
+            lines = "\n".join(
+                f"- `{slug}`: {entry['editorial_status']}"
+                + (f" ({entry['score']}/10)" if entry["score"] is not None else "")
+                + (f" — {entry['issue_url']}" if entry["issue_url"] else "")
+                for slug, entry in sorted(answers.items())
             )
-            _log(
-                f"copy-review PR={number} status=needs_human_review "
-                f"limitations={'; '.join(assessment.limitations) or 'review evidence incomplete'}"
-            )
-            marker = f"<!-- dev-agents:answer-copy-review-status merge={merge_sha} -->"
             _publish_pr_status_comment(
                 project,
                 number,
-                marker,
-                f"{marker}\n\n### Answer editorial review: `needs_human_review`\n\n"
-                f"Reviewed staging commit `{merge_sha}`. The review could not verify readiness.\n\n"
-                f"Limitations: {'; '.join(assessment.limitations) or 'Review evidence incomplete.'}",
+                summary_marker,
+                f"{summary_marker}\n\n### Answer editorial review by article\n\n{lines}\n\n"
+                "Editorial status is tracked per Answer; one article's result does not change another's.",
             )
-            return True
-        if assessment.verdict == "changes_required" and not (
-            assessment.issue_title or assessment.existing_issue_url
-        ):
-            state.complete_run(
-                "answer-copy-review",
-                run_id,
-                metadata={
-                    **metadata,
-                    "editorial_status": "needs_human_review",
-                    "result": "blocking-findings-without-copy-fix-proposal",
-                },
-            )
-            _log(
-                f"copy-review PR={number} status=needs_human_review "
-                "reason=blocking-findings-without-copy-fix-proposal"
-            )
-            marker = f"<!-- dev-agents:answer-copy-review-status merge={merge_sha} -->"
-            _publish_pr_status_comment(
-                project,
-                number,
-                marker,
-                f"{marker}\n\n### Answer editorial review: `needs_human_review`\n\n"
-                f"Blocking findings were reported without a usable copy-fix proposal for staging "
-                f"commit `{merge_sha}`. See the structured review in daemon state and logs.",
-            )
-            return True
-        if assessment.existing_issue_url:
-            existing_url = assessment.existing_issue_url
-            if not project.github or not existing_url.startswith(
-                f"https://github.com/{project.github}/issues/"
-            ):
-                raise ValueError("quality reviewer returned an issue outside the target repository")
-            existing_issue = gh_json(
-                project.repo,
-                "issue",
-                "view",
-                existing_url,
-                "--json",
-                "state,labels",
-            )
-            if existing_issue["state"] != "OPEN":
-                raise ValueError("quality reviewer tried to reuse a closed issue")
-            if not any(label["name"] == "copy-fix" for label in existing_issue["labels"]):
-                gh(project.repo, "issue", "edit", existing_url, "--add-label", "copy-fix")
-            state.complete_run(
-                "answer-copy-review",
-                run_id,
-                metadata={
-                    **metadata,
-                    "result": "existing-issue",
-                    "issue_url": existing_url,
-                },
-            )
-            _log(f"copy-review PR={number} result=existing-issue issue={existing_url}")
-            return True
-        if assessment.issue_body is None:
-            state.complete_run(
-                "answer-copy-review",
-                run_id,
-                metadata={**metadata, "result": "no-findings"},
-            )
-            _log(f"copy-review PR={number} result=no-findings")
-            return True
-        issue_body = (
-            f"{marker}\n\nRelated merged Answer: #{number} ({pr.get('html_url', '')})"
-            f"\n\n{assessment.issue_body}"
+        state.complete_run("answer-copy-review", run_id, metadata=metadata)
+        _log(
+            f"copy-review PR={number} status={aggregate} result={pr_result} "
+            f"answers={ {s: e['editorial_status'] for s, e in answers.items()} }"
         )
-        title = str(assessment.issue_title)
-        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".md") as body_file:
-            body_file.write(issue_body)
-            body_file.flush()
-            issue_url = gh(
-                project.repo,
-                "issue",
-                "create",
-                "--title",
-                title,
-                "--label",
-                "copy-fix",
-                "--body-file",
-                body_file.name,
-            )
-        state.complete_run(
-            "answer-copy-review",
-            run_id,
-            metadata={**metadata, "result": "issue-created", "issue_url": issue_url.strip()},
-        )
-        _log(f"copy-review PR={number} issue={issue_url.strip()}")
         return True
     except Exception as error:
         state.complete_run(

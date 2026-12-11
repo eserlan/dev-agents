@@ -413,6 +413,7 @@ def _run_degodify_impl(
     reasoning_effort: str = "high",
     fallback_model: str | None = None,
     fallback_reasoning_effort: str | None = None,
+    provider_options: dict[str, tuple[str | None, str | None]] | None = None,
     dry_run: bool = True,
     supplied_candidate: DegodifyFile | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
@@ -427,6 +428,7 @@ def _run_degodify_impl(
             "log_path": log_path, "timeout_seconds": timeout_seconds,
             "model": model, "reasoning_effort": reasoning_effort,
             "fallback_model": fallback_model, "fallback_reasoning_effort": fallback_reasoning_effort,
+            "provider_options": provider_options,
             "dry_run": dry_run, "supplied_candidate": supplied_candidate, "on_event": on_event,
             "stamp": stamp, "worktree": worktree,
         }, {"recursion_limit": 25 + 3 * MAX_REPAIRS})
@@ -447,6 +449,7 @@ def run_degodify(
     reasoning_effort: str = "high",
     fallback_model: str | None = None,
     fallback_reasoning_effort: str | None = None,
+    provider_options: dict[str, tuple[str | None, str | None]] | None = None,
     dry_run: bool = True,
     supplied_candidate: DegodifyFile | None = None,
     on_event: Callable[[str, dict[str, Any]], None] | None = None,
@@ -456,6 +459,7 @@ def run_degodify(
         repo, base_branch=base_branch, provider=provider, providers=providers, log_path=log_path,
         timeout_seconds=timeout_seconds, model=model, reasoning_effort=reasoning_effort,
         fallback_model=fallback_model, fallback_reasoning_effort=fallback_reasoning_effort,
+        provider_options=provider_options,
         dry_run=dry_run, supplied_candidate=supplied_candidate, on_event=on_event,
     )
 

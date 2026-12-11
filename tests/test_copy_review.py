@@ -10,8 +10,12 @@ import pytest
 from dev_agents.config import CopyReviewConfig, PrFixerConfig, ProjectConfig
 from dev_agents.copy_review import (
     _answer_page_paths,
+    _diff_changed_lines,
+    _group_page_sources,
+    _is_link_only_change,
     _parse_assessment,
     _prompt,
+    answer_editorial_status,
     is_answer_merge,
     review_answer_draft,
     review_merged_answer,
@@ -199,7 +203,8 @@ def test_prompt_requires_reader_outcomes_and_targeted_copy_fix_verification() ->
         correction_verification=True,
     )
     assert "targeted verification" in prompt
-    assert "Do not start another full-review/correction loop" in prompt
+    assert "at most 2 correction cycles in total" in " ".join(prompt.split())
+    assert "Correction attempt under verification: 1 of 2" in prompt
     assert "materially improves the reader's outcome" in prompt
     assert "Copy-fix issue to verify" in prompt
 
@@ -277,7 +282,7 @@ def test_optional_polish_and_reference_without_example_can_pass() -> None:
     assert _parse_assessment(json.dumps(payload), require_coherence=True).verdict == "clean"
 
 
-def test_correction_proposal_is_routed_to_human_without_losing_findings() -> None:
+def test_correction_verification_may_propose_one_bounded_followup_issue() -> None:
     payload = assessment(
         verdict="changes_required", issue_title="Another rewrite", issue_body="Proposed edits",
         findings=[{
@@ -289,9 +294,11 @@ def test_correction_proposal_is_routed_to_human_without_losing_findings() -> Non
     )
     payload["coherence_checks"][1]["status"] = "blocking"
     report = _parse_assessment(json.dumps(payload), require_coherence=True, correction_verification=True)
-    assert report.verdict == "needs_human_review"
+    # #23: the proposal survives parsing; the daemon enforces the two-cycle cap.
+    assert report.verdict == "changes_required"
     assert len(report.findings) == 1
-    assert report.issue_title is report.issue_body is report.existing_issue_url is None
+    assert report.issue_title == "Another rewrite"
+    assert report.issue_body == "Proposed edits"
 
 
 def test_prompt_preserves_project_policy_and_requires_evidence() -> None:
@@ -590,3 +597,335 @@ def test_failed_editorial_run_is_persisted_and_reported_on_merged_pr(
     assert record.status == "failed"
     assert record.metadata["editorial_status"] == "failed"
     assert any(args[:2] == ("api", "repos/owner/repo/issues/5/comments") for args in comments)
+
+
+def test_group_page_sources_treats_metadata_companion_as_same_answer() -> None:
+    groups = _group_page_sources(
+        [
+            ("answers/pages/scene.ts", "article"),
+            ("answers/pages/metadata/scene.ts", "metadata"),
+            ("answers/pages/other.ts", "other article"),
+        ]
+    )
+    assert [slug for slug, _pages in groups] == ["scene", "other"]
+    assert groups[0][1] == [
+        ("answers/pages/scene.ts", "article"),
+        ("answers/pages/metadata/scene.ts", "metadata"),
+    ]
+
+
+def test_link_only_change_detection_matches_reciprocal_link_edits() -> None:
+    diff = (
+        "diff --git a/answers/pages/scene.ts b/answers/pages/scene.ts\n"
+        "--- a/answers/pages/scene.ts\n+++ b/answers/pages/scene.ts\n"
+        "@@ -10,6 +10,7 @@\n     \"how-do-you-create-a-magic-system\",\n"
+        "+    \"how-do-you-balance-a-magic-system\",\n"
+        "diff --git a/answers/pages/other.ts b/answers/pages/other.ts\n"
+        "--- a/answers/pages/other.ts\n+++ b/answers/pages/other.ts\n"
+        "@@ -20,1 +20,1 @@\n-        \"Old prose sentence.\",\n+        \"New prose sentence.\",\n"
+    )
+    changed = _diff_changed_lines(diff)
+    assert _is_link_only_change(changed["answers/pages/scene.ts"])
+    assert not _is_link_only_change(changed["answers/pages/other.ts"])
+    assert not _is_link_only_change([])
+
+
+def _multi_answer_harness(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payloads: dict[str, dict[str, Any]],
+    hunks: dict[str, list[str]] | None = None,
+) -> tuple[ProjectConfig, CopyReviewConfig, StateRepository, list[tuple[str, ...]], list[str]]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
+    project = ProjectConfig(
+        repo=repo, github="owner/repo", pr_fixer=PrFixerConfig(log_dir=tmp_path / "logs")
+    )
+    settings = CopyReviewConfig(page_globs=["answers/pages/*.ts"])
+    state = StateRepository(tmp_path / "state.db", "demo", repo)
+    calls: list[tuple[str, ...]] = []
+    prompts: list[str] = []
+
+    def fake_json(_repo: Path, *args: str, **_kwargs: Any) -> Any:
+        if args[0] == "api" and "contents/answers/pages/" in args[1]:
+            slug = args[1].split("contents/answers/pages/", 1)[1]
+            return {"content": base64.b64encode(f"Article {slug}".encode()).decode()}
+        if args[:2] == ("issue", "view"):
+            if args[2] == "7":
+                return {"number": 7, "body": "Original brief", "url": "https://github.com/owner/repo/issues/7"}
+            if args[2] == "9":
+                return {
+                    "number": 9,
+                    "title": "Second fix",
+                    "body": "<!-- dev-agents:answer-copy-review merge=correction123 -->\nAcceptance criteria: resolve remaining findings\nInitial request #7",
+                    "url": "https://github.com/owner/repo/issues/9",
+                    "state": "CLOSED",
+                    "labels": [{"name": "copy-fix"}],
+                }
+            return {
+                "number": 2,
+                "title": "Correct the scene example",
+                "body": "<!-- dev-agents:answer-copy-review merge=abcdef123456 -->\nAcceptance criteria\nInitial request #7",
+                "url": "https://github.com/owner/repo/issues/2",
+                "state": "CLOSED",
+                "labels": [{"name": "copy-fix"}],
+            }
+        return []
+
+    def fake_gh(_repo: Path, *args: str, **_kwargs: Any) -> str:
+        calls.append(args)
+        if args[:2] == ("pr", "diff"):
+            parts = []
+            for slug in payloads:
+                parts.append(f"diff --git a/answers/pages/{slug}.ts b/answers/pages/{slug}.ts\n")
+                for line in (hunks or {}).get(slug, []):
+                    parts.append(f"@@ -1,1 +1,1 @@\n{line}\n")
+            return "".join(parts)
+        if args[:2] == ("issue", "create"):
+            return "https://github.com/owner/repo/issues/9"
+        return ""
+
+    def fake_agent(_provider: str, prompt: str, **kwargs: Any) -> AgentResult:
+        prompts.append(prompt)
+        slug = next(s for s in payloads if f"Article {s}.ts" in prompt)
+        kwargs["last_message_path"].parent.mkdir(parents=True, exist_ok=True)
+        kwargs["last_message_path"].write_text(json.dumps(payloads[slug]))
+        return AgentResult(0, False)
+
+    monkeypatch.setattr("dev_agents.copy_review.gh_json", fake_json)
+    monkeypatch.setattr("dev_agents.copy_review.gh", fake_gh)
+    monkeypatch.setattr("dev_agents.copy_review.run_agent", fake_agent)
+    return project, settings, state, calls, prompts
+
+
+def _blocking_payload(title: str) -> dict[str, Any]:
+    return assessment(
+        verdict="changes_required",
+        findings=[
+            {
+                "severity": "blocking",
+                "category": "teaching",
+                "location": "Worked example",
+                "evidence": "The example never resolves.",
+                "reader_impact": "A novice cannot follow it.",
+                "proposed_fix": "Show the resolved outcome.",
+            }
+        ],
+        issue_title=title,
+        issue_body="Acceptance criteria: show the resolved outcome.",
+    )
+
+
+def test_mixed_answer_pr_records_independent_per_answer_verdicts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payloads = {
+        "invitation": assessment(score=8.5),
+        "classless": _blocking_payload("Fix the classless example"),
+    }
+    project, settings, state, calls, _prompts = _multi_answer_harness(tmp_path, monkeypatch, payloads)
+    pr = {
+        "number": 10,
+        "merge_commit_sha": "mixed123",
+        "body": "Fixes #7",
+        "html_url": "https://example.test/pr/10",
+    }
+    assert review_merged_answer("demo", project, settings, state, pr)
+
+    invitation = answer_editorial_status(state, "invitation", "mixed123")
+    assert invitation is not None and invitation["editorial_status"] == "clean"
+    assert invitation["stale"] is False
+    classless = answer_editorial_status(state, "classless", "mixed123")
+    assert classless is not None and classless["editorial_status"] == "changes_required"
+    # A verdict is tied to its exact revision: a later revision has no verdict yet.
+    assert answer_editorial_status(state, "invitation", "later999") is None
+    latest = answer_editorial_status(state, "invitation")
+    assert latest is not None and latest["stale"] is False
+
+    run_id = f"answer-copy-10-{hashlib.sha256(b'mixed123').hexdigest()[:16]}"
+    record = state.load_run("answer-copy-review", run_id)
+    assert record is not None
+    assert record.metadata["answers"]["invitation"]["editorial_status"] == "clean"
+    assert record.metadata["answers"]["classless"]["editorial_status"] == "changes_required"
+    assert sum(call[:2] == ("issue", "create") for call in calls) == 1
+
+
+def test_copy_fix_verification_is_scoped_to_the_target_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payloads = {
+        "scene": assessment(score=8.5),
+        "other": _blocking_payload("Fix the other example"),
+    }
+    project, settings, state, calls, prompts = _multi_answer_harness(tmp_path, monkeypatch, payloads)
+    # Originating review of scene.ts produced copy-fix issue #2.
+    claim = state.claim_run("answer-copy-review", "originating-run", metadata={})
+    assert claim.claimed
+    state.complete_run(
+        "answer-copy-review",
+        "originating-run",
+        metadata={
+            "issue_url": "https://github.com/owner/repo/issues/2",
+            "pages": ["answers/pages/scene.ts"],
+            "original_issue": {"number": 7, "body": "Original brief"},
+        },
+    )
+    pr = {
+        "number": 4,
+        "title": "docs: Correct scene example",
+        "head": {"ref": "dev-agents/copy-fix-2"},
+        "merge_commit_sha": "correction123",
+        "body": "Fixes #2",
+        "html_url": "https://example.test/pr/4",
+    }
+    assert review_merged_answer("demo", project, settings, state, pr)
+
+    scene = answer_editorial_status(state, "scene", "correction123")
+    assert scene is not None and scene["editorial_status"] == "clean"
+    assert scene["correction_verification"] is True
+    # The incidental Answer gets its own first review, never the target's verdict.
+    other = answer_editorial_status(state, "other", "correction123")
+    assert other is not None and other["editorial_status"] == "changes_required"
+    assert other["correction_verification"] is False
+    assert sum("targeted verification" in p for p in prompts) == 1
+    assert sum(call[:2] == ("issue", "create") for call in calls) == 1
+
+    run_id = f"answer-copy-4-{hashlib.sha256(b'correction123').hexdigest()[:16]}"
+    record = state.load_run("answer-copy-review", run_id)
+    assert record is not None
+    assert record.metadata["result"] == "correction-verified"
+
+
+def _seed_originating_review(state: StateRepository) -> None:
+    claim = state.claim_run("answer-copy-review", "originating-run", metadata={})
+    assert claim.claimed
+    state.complete_run(
+        "answer-copy-review",
+        "originating-run",
+        metadata={
+            "issue_url": "https://github.com/owner/repo/issues/2",
+            "pages": ["answers/pages/scene.ts"],
+            "original_issue": {"number": 7, "body": "Original brief"},
+        },
+    )
+
+
+def test_two_bounded_copy_fix_cycles_with_early_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payloads = {"scene": _blocking_payload("Second fix for scene")}
+    project, settings, state, calls, prompts = _multi_answer_harness(tmp_path, monkeypatch, payloads)
+    _seed_originating_review(state)
+
+    first = {
+        "number": 4,
+        "title": "docs: Correct scene example",
+        "head": {"ref": "dev-agents/copy-fix-2"},
+        "merge_commit_sha": "correction123",
+        "body": "Fixes #2",
+        "html_url": "https://example.test/pr/4",
+    }
+    assert review_merged_answer("demo", project, settings, state, first)
+    scene = answer_editorial_status(state, "scene", "correction123")
+    assert scene is not None and scene["editorial_status"] == "changes_required"
+    assert scene["correction_attempt"] == 2
+    assert scene["result"] == "correction-round-2-issued"
+    assert sum(call[:2] == ("issue", "create") for call in calls) == 1
+    run_id = f"answer-copy-4-{hashlib.sha256(b'correction123').hexdigest()[:16]}"
+    record = state.load_run("answer-copy-review", run_id)
+    assert record is not None and record.metadata["result"] == "correction-round-2-issued"
+
+    # Second correction arrives; verification is clean, so the loop exits.
+    payloads["scene"] = assessment(score=9.0)
+    second = {
+        "number": 6,
+        "title": "docs: Second fix for scene",
+        "head": {"ref": "dev-agents/copy-fix-9"},
+        "merge_commit_sha": "correction456",
+        "body": "Fixes #9",
+        "html_url": "https://example.test/pr/6",
+    }
+    assert review_merged_answer("demo", project, settings, state, second)
+    scene = answer_editorial_status(state, "scene", "correction456")
+    assert scene is not None and scene["editorial_status"] == "clean"
+    assert scene["correction_attempt"] == 2
+    run_id = f"answer-copy-6-{hashlib.sha256(b'correction456').hexdigest()[:16]}"
+    record = state.load_run("answer-copy-review", run_id)
+    assert record is not None and record.metadata["result"] == "correction-verified"
+    assert sum("targeted verification" in p for p in prompts) == 2
+    assert sum(call[:2] == ("issue", "create") for call in calls) == 1
+
+
+def test_second_cycle_exhausted_routes_to_human_without_third_issue(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payloads = {"scene": _blocking_payload("Third fix must not happen")}
+    project, settings, state, calls, _prompts = _multi_answer_harness(tmp_path, monkeypatch, payloads)
+    _seed_originating_review(state)
+    # The correction under review already is cycle 2.
+    claim = state.claim_run("answer-editorial", "seed-scene", metadata={})
+    assert claim.claimed
+    state.complete_run(
+        "answer-editorial",
+        "seed-scene",
+        metadata={
+            "slug": "scene",
+            "source_revision": "orig123",
+            "issue_url": "https://github.com/owner/repo/issues/2",
+            "correction_attempt": 2,
+            "editorial_status": "changes_required",
+        },
+    )
+    pr = {
+        "number": 4,
+        "title": "docs: Correct scene example",
+        "head": {"ref": "dev-agents/copy-fix-2"},
+        "merge_commit_sha": "correction123",
+        "body": "Fixes #2",
+        "html_url": "https://example.test/pr/4",
+    }
+    assert review_merged_answer("demo", project, settings, state, pr)
+    scene = answer_editorial_status(state, "scene", "correction123")
+    assert scene is not None and scene["editorial_status"] == "needs_human_review"
+    assert scene["result"] == "correction-needs-human-review"
+    assert not any(call[:2] == ("issue", "create") for call in calls)
+    run_id = f"answer-copy-4-{hashlib.sha256(b'correction123').hexdigest()[:16]}"
+    record = state.load_run("answer-copy-review", run_id)
+    assert record is not None and record.metadata["result"] == "correction-needs-human-review"
+
+
+def test_copy_fix_merge_exempts_link_only_sibling_from_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payloads = {
+        "scene": assessment(score=8.5),
+        "other": _blocking_payload("Must never be reviewed in this PR"),
+    }
+    hunks = {"other": ['+    "scene",']}
+    project, settings, state, calls, prompts = _multi_answer_harness(
+        tmp_path, monkeypatch, payloads, hunks
+    )
+    _seed_originating_review(state)
+    pr = {
+        "number": 4,
+        "title": "docs: Correct scene example",
+        "head": {"ref": "dev-agents/copy-fix-2"},
+        "merge_commit_sha": "correction123",
+        "body": "Fixes #2",
+        "html_url": "https://example.test/pr/4",
+    }
+    assert review_merged_answer("demo", project, settings, state, pr)
+
+    scene = answer_editorial_status(state, "scene", "correction123")
+    assert scene is not None and scene["editorial_status"] == "clean"
+    other = answer_editorial_status(state, "other", "correction123")
+    assert other is not None and other["editorial_status"] == "exempt_link_only"
+    assert other["result"] == "exempt-link-only"
+    # Only the target was sent to the reviewer; no issue for the sibling.
+    assert len(prompts) == 1 and "targeted verification" in prompts[0]
+    assert not any(call[:2] == ("issue", "create") for call in calls)
+    run_id = f"answer-copy-4-{hashlib.sha256(b'correction123').hexdigest()[:16]}"
+    record = state.load_run("answer-copy-review", run_id)
+    assert record is not None and record.metadata["result"] == "correction-verified"
+    assert record.metadata["answers"]["other"]["editorial_status"] == "exempt_link_only"

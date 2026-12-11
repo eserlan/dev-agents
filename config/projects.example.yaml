@@ -58,6 +58,10 @@ projects:
       reasoning_effort: medium
       fallback_provider: claude
       fallback_model: claude-sonnet-5-5
+      fallbacks:
+        - provider: agy
+          model: gemini-4-hydrogen-medium
+          reasoning_effort: medium
       timeout_minutes: 30
     # Optional issue-driven fixer. Open issues carrying this label are handled in an isolated
     # branch and submitted as PRs; the normal PR review/fix workflow then takes over.

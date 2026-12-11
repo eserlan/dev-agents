@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -17,7 +18,13 @@ from pathlib import Path
 # Claude: "You've hit your limit · resets 11pm (Europe/Oslo)", also "your weekly limit" and
 # "your 5-hour limit", and a reset on a later day as "resets Nov 24, 12am".
 USAGE_LIMIT_PATTERN = re.compile(
-    r"hit your (?:usage |weekly |5-hour |[\w-]+ )?limit|usage limit reached", re.IGNORECASE
+    r"hit your (?:usage |weekly |5-hour |[\w-]+ )?limit"
+    r"|usage limit reached"
+    r"|quota exceeded"
+    r"|out of (?:tokens|quota)"
+    r"|insufficient[_ ]quota"
+    r"|resource_exhausted",
+    re.IGNORECASE,
 )
 _RESET_AT = re.compile(
     r"(?:try again at|resets)(?: ([A-Z][a-z]{2}) (\d{1,2}),)? (\d{1,2})(?::(\d{2}))?\s*([AP]M)?",
@@ -78,3 +85,18 @@ def quota_blocked_until(
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return until if until > (now or datetime.now().astimezone()) else None
+
+
+def format_quota_exhaustion(
+    providers: Iterable[str], now: datetime | None = None, root: Path | None = None
+) -> str:
+    """Format an explicit, human-readable summary of providers currently out of tokens/quota."""
+    parts: list[str] = []
+    for provider in providers:
+        until = quota_blocked_until(provider, now=now, root=root)
+        if until is not None:
+            parts.append(f"{provider} (resets {until.isoformat()})")
+        else:
+            parts.append(f"{provider} (exhausted)")
+    joined = ", ".join(parts) if parts else "none"
+    return f"All configured providers are out of tokens/quota and cannot run this job: {joined}"

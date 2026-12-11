@@ -416,14 +416,22 @@ def _run_sweep_command(parser: argparse.ArgumentParser, arguments: argparse.Name
             claims.record_event("sweep", run_id, event, event, metadata=payload)
 
     try:
+        sweep_fallbacks = config.resolved_fallbacks()
         result = run_sweep(
             project.repo, persona,
             personas_dir=config.personas_dir, base_branch=config.base_branch,
-            providers=[*config.providers, *([config.fallback_provider] if config.fallback_provider else [])],
+            providers=[
+                *config.providers,
+                *(entry.provider for entry in sweep_fallbacks if entry.provider not in config.providers),
+            ],
             log_path=config.log_dir / f"sweep-{persona}.log" if config.log_dir else None,
             timeout_seconds=config.timeout_minutes * 60,
             model=config.model, reasoning_effort=config.reasoning_effort,
             fallback_model=config.fallback_model, fallback_reasoning_effort=config.fallback_reasoning_effort,
+            provider_options={
+                entry.provider: (entry.model, entry.reasoning_effort)
+                for entry in sweep_fallbacks
+            },
             recent_limit=config.recent_pull_requests, dry_run=not arguments.execute, on_event=record,
         )
     except (PersonaError, RuntimeError) as error:
