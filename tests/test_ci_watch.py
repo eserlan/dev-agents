@@ -99,7 +99,7 @@ def test_a_repeated_test_failure_opens_a_fixable_issue(check) -> None:
 def test_one_failure_is_not_reported(check) -> None:
     fake = FakeGitHub([_run(2, "failure"), _run(1, "success")])
 
-    assert check(fake) == []
+    assert check(fake) == ["no-action reason=below-threshold failures=1/2"]
     assert not fake.created()
 
 
@@ -119,7 +119,7 @@ def test_an_open_issue_is_not_duplicated(check) -> None:
     fake = FakeGitHub([_run(2, "failure"), _run(1, "failure")])
     fake.issues = [_issue()]
 
-    assert check(fake) == []
+    assert check(fake) == ["no-action reason=already-reported issue=7"]
     assert not fake.calls
 
 
@@ -134,5 +134,5 @@ def test_runs_from_before_the_issue_closed_do_not_reopen_it(check) -> None:
     fake = FakeGitHub([_run(2, "failure"), _run(1, "failure")])
     fake.issues = [_issue("CLOSED", "2026-01-03T00:00:00Z")]
 
-    assert check(fake) == []
+    assert check(fake) == ["no-action reason=no-new-runs"]
     assert not fake.created()

@@ -540,10 +540,15 @@ class PrFixerService:
                 return entry.model, entry.reasoning_effort
         return self.config.fallback_model, self.config.fallback_reasoning_effort
 
-    def _review_provider_options(self, provider: str) -> tuple[str | None, str | None]:
+    def _review_provider_options(
+        self, provider: str, changed_lines: int = 0
+    ) -> tuple[str | None, str | None]:
         """Model and reasoning effort for the read-only auditor of one of `_providers()`."""
         model, effort = self._provider_options(provider)
         if provider == PR_FIX_PROVIDER:
+            large = self.config.review_large_pr_lines
+            if large and changed_lines >= large and self.config.review_large_pr_reasoning_effort:
+                return model, self.config.review_large_pr_reasoning_effort
             return model, self.config.review_reasoning_effort or effort
         for entry in self.config.resolved_fallbacks():
             if entry.provider == provider:
@@ -1687,7 +1692,8 @@ The agent did not complete the fix for PR #{number}. Feedback remains actionable
                                     "result": AgentResult(1, previous.timed_out if previous else False)}
                         _log(f"fallback-start pr={number} provider={provider}")
                     model, effort = self._provider_options(provider)
-                    review_effort = self._review_provider_options(provider)[1]
+                    changed_lines = sum(int((meta or {}).get(key) or 0) for key in ("additions", "deletions"))
+                    review_effort = self._review_provider_options(provider, changed_lines)[1]
                     report.update(
                         agent_provider=provider,
                         agent_model=model or (CODEX_MODEL if provider == PR_FIX_PROVIDER else provider),

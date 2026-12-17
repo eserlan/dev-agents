@@ -53,7 +53,22 @@ issue_fixers:
 
 Tests or coverage thresholds that fail in `consecutive_failures` runs in a row (default 2) get a
 `ci-fix` issue, which the queue above picks up. Repeated failures that name neither get a
-`ci-infra` issue for a person. The next passing run closes the issue.
+`ci-infra` issue for a person. The next passing run closes the issue. Every check logs one
+`ci-watch` line, including why it did nothing (for example `reason=below-threshold`).
+
+## Review effort for big PRs
+
+Findings per changed line drop sharply on big PRs, so their Codex auditor can run harder than
+the default `review_reasoning_effort`:
+
+```yaml
+pr_fixer:
+  review_reasoning_effort: high
+  review_large_pr_lines: 400            # additions plus deletions
+  review_large_pr_reasoning_effort: xhigh
+```
+
+Fallback reviewers keep their own effort whatever the PR's size.
 
 ## GitHub Actions runner
 
