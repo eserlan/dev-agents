@@ -79,6 +79,32 @@ def test_a_new_head_is_planned_against_the_latest_initial_audit(tmp_path: Path) 
         "pr-review-42-second", "second-sha", report)
 
 
+def test_a_push_after_a_fix_pause_is_scoped_but_one_after_a_real_halt_is_not(tmp_path: Path) -> None:
+    """pause:fix only withholds the repair; a halt over recurring findings asks for a fresh look."""
+    report = {"verdict": "findings", "findings": [{"location": "a.ts:1"}]}
+    for halt, paused, expected in [
+        ("fixing paused by the pause:fix label; findings retained", True, "incremental"),
+        ("findings keep recurring in data-integrity in `a.ts`", False, "full"),
+    ]:
+        repo = tmp_path / f"repo-{expected}"
+        repo.mkdir()
+        database = repo / "state.db"
+        state = StateRepository(database, "demo", repo)
+        state.claim_run("pr-review", "pr-review-42-first", metadata={
+            "pull_request": 42, "head_sha": "first-sha", "review_round": 0,
+            "review_chain_id": "pr-review-42-first"})
+        state.complete_run("pr-review", "pr-review-42-first", status="completed", metadata={
+            "audit_report": report, "reviewed_head_sha": "first-sha",
+            "review_halted": halt, "review_fix_paused": paused})
+        service = PrFixerService("demo", ProjectConfig(repo=repo, github="owner/repo"),
+                                 PrFixerConfig(state_path=database))
+
+        plan = service._review_plan(42, "human-sha", human_head=True)
+
+        assert plan is not None and plan["scope"] == expected
+        assert service._review_plan(42, "bot-sha") is None
+
+
 def test_scoped_prompt_names_the_changed_files_and_carries_the_prior_findings(tmp_path: Path) -> None:
     prior = {"verdict": "findings", "findings": [{"location": "a.ts:1", "impact": "GM notes leak"}]}
     scoped = _review_prompt(tmp_path, 42, {}, "staging", [], parent_sha="old-sha", prior_report=prior,
