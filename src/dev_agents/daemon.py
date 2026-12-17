@@ -47,6 +47,7 @@ from dev_agents.workflows.bluesky_reminders import (
     latest_publication_time,
     select_bluesky_reminder,
 )
+from dev_agents.workflows.ci_watch import check_ci
 from dev_agents.workflows.content_queue import (
     draft_backlog_item,
     next_backlog_item,
@@ -570,6 +571,23 @@ def serve(project_name: str, project: ProjectConfig, config: PrFixerConfig) -> N
         def log_message(self, *_: object) -> None:
             pass
 
+    def ci_watch_scheduler() -> None:
+        """Turn repeated CI failures into issues; state lives in GitHub, not here."""
+        if not project.ci_watch or project.github is None:
+            return
+        due = {index: 0.0 for index in range(len(project.ci_watch))}
+        while True:
+            for index, watch in enumerate(project.ci_watch):
+                if time.monotonic() < due[index]:
+                    continue
+                due[index] = time.monotonic() + watch.poll_seconds
+                try:
+                    for action in check_ci(project.repo, project.github, watch):
+                        _log(f"ci-watch workflow={watch.workflow} {action}")
+                except Exception as error:  # noqa: BLE001 - scheduler keeps serving
+                    _log(f"ci-watch workflow={watch.workflow} error: {error}")
+            time.sleep(60)
+
     def release_comms_scheduler() -> None:
         """Resume due publication batches without holding a worker thread asleep."""
         comms_config = project.release_comms
@@ -1045,6 +1063,7 @@ def serve(project_name: str, project: ProjectConfig, config: PrFixerConfig) -> N
     for issue_service in issue_services:
         Thread(target=issue_service.reconcile, daemon=True).start()
         Thread(target=issue_service.reconcile_loop, daemon=True).start()
+    Thread(target=ci_watch_scheduler, daemon=True).start()
     Thread(target=release_comms_scheduler, daemon=True).start()
     Thread(target=content_queue_scheduler, daemon=True).start()
     Thread(target=instagram_image_backfill_scheduler, daemon=True).start()
