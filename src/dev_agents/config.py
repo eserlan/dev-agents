@@ -153,6 +153,24 @@ class SweepConfig(BaseModel):
         )
 
 
+class CiWatchConfig(BaseModel):
+    """File an issue when a CI workflow keeps failing (see ``dev_agents.workflows.ci_watch``).
+
+    Failing tests or a missed coverage threshold get ``label``, which an issue fixer queue can
+    pick up. Failures without either get ``infra_label``, which is left for a person.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    # Workflow file name, e.g. "coverage-deploy.yml".
+    workflow: str
+    branch: str = "main"
+    label: str = "ci-fix"
+    infra_label: str = "ci-infra"
+    consecutive_failures: int = Field(default=2, ge=1, le=10)
+    poll_seconds: int = Field(default=900, ge=60)
+
+
 class ProjectConfig(BaseModel):
     """A target repository available to workflows."""
 
@@ -176,6 +194,7 @@ class ProjectConfig(BaseModel):
     # e.g. a "bug" queue plus a "gui-fix" enhancement queue running together.
     issue_fixers: list[IssueFixerConfig] = []
     copy_review: CopyReviewConfig | None = None
+    ci_watch: list[CiWatchConfig] = []
     sweep: SweepConfig | None = None
     release_comms: ReleaseCommsConfig | None = None
     discord_notifications: DiscordNotificationsConfig | None = None
