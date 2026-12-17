@@ -594,6 +594,10 @@ class PrFixerService:
             if head_sha in halted_heads or head_sha in own or not human_head:
                 return None
             if str(runs[0].metadata.get("head_sha", "")) != head_sha:
+                # A pause:fix halt only withheld the repair; nothing about the PR's approach was
+                # in question, so a person's next push is scoped like any repeat audit.
+                if runs[0].metadata.get("review_fix_paused"):
+                    return self._initial_review_plan(number, head_sha, runs)
                 return fresh_plan
         latest = runs[0]
         metadata = latest.metadata
@@ -1151,6 +1155,7 @@ A follow-up comment will report the outcome.
                 "review_halted": report["review_halted"],
                 "review_report": report.get("review_report"), "review_report_valid": False,
                 "repair_pending": False, "own_commits": report.get("own_commits") or [],
+                "review_fix_paused": bool(report.get("review_fix_paused")),
             })
             if report.get("review_recurring"):
                 body = (
