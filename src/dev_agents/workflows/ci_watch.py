@@ -130,15 +130,17 @@ def check_ci(repo: Path, slug: str, config: CiWatchConfig) -> list[str]:
         repo, slug, config, None if open_issues else max(closed, default=None)
     )
     if not results:
-        return []
+        return ["no-action reason=no-new-runs"]
     latest = results[0]
     if not latest["failed_jobs"]:
         for issue in open_issues:
             comment = f"`{config.workflow}` passed again: {latest['html_url']}"
             gh(repo, "issue", "close", str(issue["number"]), "--comment", comment)
-        return [f"closed issue={issue['number']}" for issue in open_issues]
+        closed_now = [f"closed issue={issue['number']}" for issue in open_issues]
+        return closed_now or ["no-action reason=passing"]
     if len(results) < config.consecutive_failures or not all(r["failed_jobs"] for r in results):
-        return []
+        streak = next((i for i, r in enumerate(results) if not r["failed_jobs"]), len(results))
+        return [f"no-action reason=below-threshold failures={streak}/{config.consecutive_failures}"]
 
     per_run = [
         [
@@ -153,7 +155,7 @@ def check_ci(repo: Path, slug: str, config: CiWatchConfig) -> list[str]:
     # Only what failed every time: a test that fails once and passes next run is flaky.
     repeated = [item for item in per_run[0] if all(item in other for other in per_run[1:])]
     if not repeated and any(per_run):
-        return []
+        return ["no-action reason=flaky (no test failed every run)"]
     code = bool(repeated)
     label = config.label if code else config.infra_label
     existing = next(
@@ -168,7 +170,7 @@ def check_ci(repo: Path, slug: str, config: CiWatchConfig) -> list[str]:
         seen = str(existing["body"]) + "".join(str(c.get("body", "")) for c in existing["comments"])
         new = [item for item in repeated if item.replace("`", "")[:300] not in seen]
         if not new:
-            return []
+            return [f"no-action reason=already-reported issue={existing['number']}"]
         comment = f"Also failing now ({latest['html_url']}):\n\n{_bullets(new)}"
         gh(repo, "issue", "comment", str(existing["number"]), "--body", comment)
         return [f"commented issue={existing['number']}"]

@@ -37,6 +37,21 @@ def setup_repository(tmp_path: Path) -> tuple[Path, Path, str]:
     return origin, repo, head
 
 
+def test_large_pr_review_effort_applies_to_codex_auditor_only(tmp_path: Path) -> None:
+    """A PR at or over the size threshold gets the large-PR effort; smaller ones and fallbacks do not."""
+    service = PrFixerService("demo", ProjectConfig(repo=tmp_path, github="owner/repo"), PrFixerConfig(
+        state_path=tmp_path / "state.db", worktree_dir=tmp_path / "worktrees", log_dir=tmp_path / "logs",
+        model="gpt-6-luna", reasoning_effort="medium", review_reasoning_effort="high",
+        review_large_pr_lines=400, review_large_pr_reasoning_effort="xhigh",
+        fallback_provider="claude", fallback_model="claude-sonnet-5-5", fallback_reasoning_effort="low",
+    ))
+    assert service._review_provider_options("codex", 399) == ("gpt-6-luna", "high")
+    assert service._review_provider_options("codex", 400) == ("gpt-6-luna", "xhigh")
+    assert service._review_provider_options("codex") == ("gpt-6-luna", "high")
+    assert service._review_provider_options("claude", 5000) == ("claude-sonnet-5-5", "low")
+    assert service._provider_options("codex") == ("gpt-6-luna", "medium")
+
+
 def test_review_effort_applies_to_auditor_but_not_fixer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The read-only auditor can run harder than the repair it gates."""
     _origin, repo, head = setup_repository(tmp_path)

@@ -357,6 +357,11 @@ class PrFixerConfig(BaseModel):
     review_reasoning_effort: str | None = None
     # None inherits ``fallback_reasoning_effort``.
     review_fallback_reasoning_effort: str | None = None
+    # A big PR gets far fewer findings per changed line, so its Codex auditor can run harder:
+    # PRs changing at least ``review_large_pr_lines`` lines (additions plus deletions) use
+    # ``review_large_pr_reasoning_effort``. Leave either unset to use one effort for all sizes.
+    review_large_pr_lines: int | None = Field(default=None, ge=1)
+    review_large_pr_reasoning_effort: str | None = None
     timeout_minutes: int = 20
     reconcile_interval_seconds: int = 300
     review_without_copilot: bool = True
